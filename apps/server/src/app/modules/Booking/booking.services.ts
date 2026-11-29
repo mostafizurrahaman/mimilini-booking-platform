@@ -1907,6 +1907,16 @@ const artistCancelBooking = async (
       ? `Booking cancelled successfully. A penalty of $${penaltyIncurred} AUD was issued for cancellation ${timeframeLabel}, and your profile is hidden from client search until paid.`
       : `Booking cancelled successfully (${timeframeLabel} - zero penalty).`
 
+  const professionalName =
+    (user as any)?.name ||
+    (typeof booking.artist === 'object' ? (booking.artist as any)?.name : null) ||
+    'Professional'
+
+  const customerCancelMessage =
+    totalPaid > 0
+      ? `${professionalName} cancelled this booking. You received $${refundCreditAmount} Platform Credit (Total paid $${totalPaid} - Platform processing fee $${totalTransactionFee}).`
+      : `${professionalName} cancelled this booking. No payment was charged.`
+
   await recordBookingHistory({
     booking: booking._id,
     bookingNumber: booking.bookingNumber,
@@ -1914,9 +1924,18 @@ const artistCancelBooking = async (
     milestone: BOOKING_TIMELINE_MILESTONE.CANCELLED,
     title: 'Booking Cancelled by Professional',
     description: artistCancelMessage,
+    customerTitle: 'Booking Cancelled by Professional',
+    customerDescription: customerCancelMessage,
+    artistTitle: 'You Cancelled Booking',
+    artistDescription: artistCancelMessage,
     performedBy: user._id,
     performedByRole: booking.cancelledByRole,
     note: booking.cancellationReason,
+    metadata: {
+      totalPaid,
+      totalTransactionFee,
+      refundCreditAmount,
+    },
   })
 
   try {
@@ -1927,7 +1946,7 @@ const artistCancelBooking = async (
         senderName: user.name,
         senderPicture: user.profileImage,
         title: 'Booking Cancelled by Professional',
-        message: `${user.name} has cancelled booking #${booking.bookingNumber}.${refundCreditAmount > 0 ? ` A full refund of $${refundCreditAmount} Platform Credit has been credited to your wallet.` : ' No payment was charged.'}`,
+        message: `${user.name} has cancelled booking #${booking.bookingNumber}.${refundCreditAmount > 0 ? ` You received $${refundCreditAmount} Platform Credit (Total paid $${totalPaid} - Platform processing fee $${totalTransactionFee}).` : ' No payment was charged.'}`,
         type: NOTIFICATION_TYPE.BOOKING_CANCELLED,
         bookingId: booking._id,
         bookingNumber: booking.bookingNumber,
@@ -4390,6 +4409,23 @@ const completeBooking = async (
     )
   }
 
+  // Appointment date & time validation: Service cannot be completed before scheduled commencement
+  if (booking.bookingDate && booking.startTime) {
+    const appointmentDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+    const appointmentDateTime = moment.tz(
+      `${appointmentDateStr} ${booking.startTime}`,
+      'YYYY-MM-DD HH:mm',
+      'Australia/Sydney'
+    )
+    const nowSydney = moment.tz('Australia/Sydney')
+    if (appointmentDateTime.isValid() && nowSydney.isBefore(appointmentDateTime)) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Cannot complete booking before scheduled appointment time (${appointmentDateStr} ${booking.startTime} Sydney time).`
+      )
+    }
+  }
+
   assertFullPaymentCaptured(booking, 'complete booking')
 
   let proofPhotoUrls: string[] = []
@@ -5654,7 +5690,16 @@ const getTimelineRoleMessages = (params: {
           desc && !desc.toLowerCase().startsWith('professional cancelled')
             ? desc
             : 'You cancelled this booking'
-        const customerCleanDesc = `${artistName} cancelled this booking. Full refund/credit issued to your wallet.`
+        const meta = params.metadata
+        let customerCleanDesc = `${artistName} cancelled this booking.`
+        if (meta && typeof meta.totalPaid === 'number') {
+          customerCleanDesc =
+            meta.totalPaid > 0
+              ? `${artistName} cancelled this booking. You received $${meta.refundCreditAmount} Platform Credit (Total paid $${meta.totalPaid} - Platform processing fee $${meta.totalTransactionFee}).`
+              : `${artistName} cancelled this booking. No payment was charged.`
+        } else {
+          customerCleanDesc = `${artistName} cancelled this booking. Platform credit has been issued to your wallet.`
+        }
         return {
           customerTitle: 'Booking Cancelled by Professional',
           customerDescription: customerCleanDesc,
