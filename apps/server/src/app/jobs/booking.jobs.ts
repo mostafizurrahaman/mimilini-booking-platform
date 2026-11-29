@@ -741,13 +741,13 @@ export const processExpiredRescheduleRequests = async () => {
         status: booking.status,
         milestone: BOOKING_TIMELINE_MILESTONE.RESCHEDULED,
         title: 'Reschedule Request Expired',
-        description: `Reschedule request expired (${expireReason}). Original appointment on ${moment(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime} remains in place.`,
+        description: `Reschedule request expired (${expireReason}). Original appointment on ${moment.utc(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime} remains in place.`,
         performedByRole: 'system',
         note: expireReason,
       })
 
       // Notify both parties
-      const apptFormatted = `${moment(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime}`
+      const apptFormatted = `${moment.utc(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime}`
       try {
         await Promise.all([
           notificationServices.sendNotification({

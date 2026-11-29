@@ -2,7 +2,7 @@ import PDFDocument from 'pdfkit'
 import { uploadBufferToS3 } from 'packages/media-hub/src'
 import { Booking, ArtistProfile } from '@repo/db'
 import { logger } from '@app/libs/logger'
-import moment from 'moment'
+import moment from 'moment-timezone'
 
 export interface IInvoicePdfData {
   title: string
@@ -764,11 +764,11 @@ export const generateAndSaveBookingCustomPdf = async (bookingId: string) => {
     const customPdfUrl = await generateAndUploadCustomerInvoicePdf({
       title: isGst ? 'TAX INVOICE' : 'INVOICE',
       invoiceNumber: `INV-${booking.bookingNumber}`,
-      issueDate: moment(booking.createdAt || new Date()).format('DD MMM YYYY'),
-      dueDate: moment(booking.balancePayment?.dueDate || new Date()).format('DD MMM YYYY'),
+      issueDate: moment(booking.createdAt || new Date()).tz('Australia/Sydney').format('DD MMM YYYY'),
+      dueDate: moment(booking.balancePayment?.dueDate || new Date()).tz('Australia/Sydney').format('DD MMM YYYY'),
       statusText,
       bookingNumber: booking.bookingNumber,
-      appointmentDate: `${moment(booking.bookingDate).format('DD MMM YYYY')} ${booking.startTime}`,
+      appointmentDate: `${moment.utc(booking.bookingDate).format('DD MMM YYYY')} ${booking.startTime}`,
       serviceType: booking.visitType || 'home_visit',
       seller: {
         name: artistProfile?.businessName || (booking.artist as any)?.name || 'Independent Professional',
@@ -832,7 +832,7 @@ export const generateAndSaveBalanceReceiptPdf = async (bookingId: string) => {
     const receiptUrl = await generateAndUploadBalanceReceiptPdf({
       receiptNumber: `RCT-${booking.bookingNumber}-B`,
       bookingNumber: booking.bookingNumber,
-      receiptDate: moment(booking.balancePayment?.paidAt || new Date()).format('DD MMM YYYY, hh:mm A'),
+      receiptDate: moment(booking.balancePayment?.paidAt || new Date()).tz('Australia/Sydney').format('DD MMM YYYY, hh:mm A'),
       customerName: (booking.customer as any)?.name || 'Valued Client',
       customerEmail: (booking.customer as any)?.email || null,
       artistName:
@@ -880,7 +880,7 @@ export const generateAndSaveCreditNotePdf = async (bookingId: string, reason?: s
       creditNoteNumber,
       originalInvoiceNumber: `INV-${booking.bookingNumber}`,
       bookingNumber: booking.bookingNumber,
-      date: moment(booking.cancelledAt || new Date()).format('DD MMM YYYY'),
+      date: moment(booking.cancelledAt || new Date()).tz('Australia/Sydney').format('DD MMM YYYY'),
       customerName: (booking.customer as any)?.name || 'Valued Client',
       customerEmail: (booking.customer as any)?.email || null,
       reason: reason || booking.cancellationReason || 'Booking cancelled',

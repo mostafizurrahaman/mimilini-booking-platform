@@ -437,7 +437,9 @@ const getAdminRefundDetails = async (id: string) => {
       name: (booking.customer as any)?.name || 'Sarah Mitchell',
       email: (booking.customer as any)?.email || '',
       phoneNumber: (booking.customer as any)?.phone || 'N/A',
-      bookingDate: moment(booking.bookingDate || booking.createdAt).format('MMMM D, YYYY'),
+      bookingDate: booking.bookingDate
+        ? moment.utc(booking.bookingDate).format('MMMM D, YYYY')
+        : moment(booking.createdAt).tz('Australia/Sydney').format('MMMM D, YYYY'),
       paymentMethod: booking.stripePaymentMethodId ? 'Visa •••• 4242' : 'Platform Credit',
       transactionId: booking.initialPayment?.stripePaymentIntentId || `txn_${booking.bookingNumber}`,
     },
@@ -447,7 +449,7 @@ const getAdminRefundDetails = async (id: string) => {
       businessName: artistProfile?.businessName || (booking.artist as any)?.name || 'Studio',
       serviceCategory: categoryDoc?.name || 'Beauty & Wellness',
       serviceName: (booking.service as any)?.name || 'Beauty Service',
-      appointmentDate: moment(booking.bookingDate).format('MMMM D, YYYY'),
+      appointmentDate: moment.utc(booking.bookingDate).format('MMMM D, YYYY'),
       appointmentTime: `${booking.startTime} — ${booking.endTime}`,
     },
 
@@ -460,8 +462,8 @@ const getAdminRefundDetails = async (id: string) => {
 
     cancellationDetails: {
       cancelledBy: booking.cancelledByRole || 'Client',
-      cancellationDate: moment(booking.cancelledAt || booking.updatedAt).format('MMMM D, YYYY'),
-      cancellationTime: moment(booking.cancelledAt || booking.updatedAt).format('h:mm A'),
+      cancellationDate: moment(booking.cancelledAt || booking.updatedAt).tz('Australia/Sydney').format('MMMM D, YYYY'),
+      cancellationTime: moment(booking.cancelledAt || booking.updatedAt).tz('Australia/Sydney').format('h:mm A'),
       refundPolicyApplied: '24-Hour Cancellation Policy',
       reason: booking.cancellationReason || 'Requested by client',
     },

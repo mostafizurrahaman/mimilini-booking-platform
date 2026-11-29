@@ -1,5 +1,5 @@
 import type { IBookingDoc } from '@repo/db'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import configs from '@app/configs'
 
 export interface IBookingTaxInvoice {
@@ -145,8 +145,8 @@ export const generateBookingTaxInvoice = (
     invoiceTitle: 'TAX INVOICE',
     invoiceNumber: `INV-${booking.bookingNumber}`,
     bookingNumber: booking.bookingNumber,
-    issueDate: moment(booking.createdAt || new Date()).format('YYYY-MM-DD HH:mm:ss'),
-    appointmentDate: `${moment(booking.bookingDate).format('YYYY-MM-DD')} ${booking.startTime}`,
+    issueDate: moment(booking.createdAt || new Date()).tz('Australia/Sydney').format('YYYY-MM-DD HH:mm:ss'),
+    appointmentDate: `${moment.utc(booking.bookingDate).format('YYYY-MM-DD')} ${booking.startTime}`,
     currency: 'AUD',
 
     seller: {
@@ -284,7 +284,7 @@ export const generateBalancePaymentReceipt = (booking: any): IBalancePaymentRece
     receiptNumber: `RCT-${booking.bookingNumber}`,
     bookingNumber: booking.bookingNumber,
     bookingGroupId: booking.bookingGroupId || `GRP-${booking.bookingNumber}`,
-    issueDate: moment(booking.balancePayment?.paidAt || new Date()).format('YYYY-MM-DD HH:mm:ss'),
+    issueDate: moment(booking.balancePayment?.paidAt || new Date()).tz('Australia/Sydney').format('YYYY-MM-DD HH:mm:ss'),
     currency: 'AUD',
     serviceName,
     totalBookingPrice: booking.totalBookingPrice,
@@ -295,7 +295,7 @@ export const generateBalancePaymentReceipt = (booking: any): IBalancePaymentRece
     paymentDetails: {
       stripePaymentIntentId: booking.balancePayment?.stripePaymentIntentId || null,
       stripeReceiptUrl: booking.balancePayment?.stripeReceiptUrl || null,
-      paidAt: moment(booking.balancePayment?.paidAt || new Date()).toISOString(),
+      paidAt: moment(booking.balancePayment?.paidAt || new Date()).tz('Australia/Sydney').toISOString(),
       paymentStage: 'BALANCE_80',
     },
     customer: {
@@ -378,7 +378,7 @@ export const generateArtistRctiInvoice = (booking: any): IArtistRctiInvoice => {
     invoiceNumber: `RCTI-${booking.bookingNumber}`,
     bookingNumber: booking.bookingNumber,
     bookingGroupId: booking.bookingGroupId || `GRP-${booking.bookingNumber}`,
-    issueDate: moment(booking.balancePayment?.paidAt || booking.updatedAt || new Date()).format(
+    issueDate: moment(booking.balancePayment?.paidAt || booking.updatedAt || new Date()).tz('Australia/Sydney').format(
       'YYYY-MM-DD HH:mm:ss'
     ),
     currency: 'AUD',

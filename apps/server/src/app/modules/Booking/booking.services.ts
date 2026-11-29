@@ -2775,7 +2775,7 @@ const issueCustomerStripeInvoice = async (booking: any) => {
       const artistAbnText = artistProfile?.abn ? `, ABN: ${artistProfile.abn}` : ''
 
       const siteTitle = configs.site?.name || 'Stunner alert'
-      const appointmentDateStr = `${moment(booking.bookingDate).format('DD MMM YYYY')}, ${booking.startTime}`
+      const appointmentDateStr = `${moment.utc(booking.bookingDate).format('DD MMM YYYY')}, ${booking.startTime}`
 
       let dueDateUnix: number | undefined
       if (booking.balancePayment?.dueDate) {
@@ -4740,7 +4740,7 @@ const requestReschedule = async (
   }
 
   // 1. Cannot reschedule to the exact same appointment date and time as currently scheduled
-  const currentScheduledDate = moment(booking.bookingDate).format('YYYY-MM-DD')
+  const currentScheduledDate = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
   if (currentScheduledDate === payload.newDate && booking.startTime === normalizedNewStartTime) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
@@ -4750,7 +4750,7 @@ const requestReschedule = async (
 
   // 2. Cannot send duplicate reschedule request if one is already pending for this same date and time
   if (booking.rescheduleRequest && booking.rescheduleRequest.status === 'pending') {
-    const existingRescheduleDate = moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD')
+    const existingRescheduleDate = moment.utc(booking.rescheduleRequest.newDate).format('YYYY-MM-DD')
     if (
       existingRescheduleDate === payload.newDate &&
       booking.rescheduleRequest.newStartTime === normalizedNewStartTime
@@ -6329,8 +6329,8 @@ const getRecentBookingsAdmin = async (queryLimit = 6) => {
       bookingDate: b.bookingDate,
       startTime: b.startTime,
       date: b.bookingDate
-        ? moment(b.bookingDate).format('MMM D, YYYY')
-        : moment(b.createdAt).format('MMM D, YYYY'),
+        ? moment.utc(b.bookingDate).format('MMM D, YYYY')
+        : moment(b.createdAt).tz('Australia/Sydney').format('MMM D, YYYY'),
       createdAt: b.createdAt,
     }
   })
