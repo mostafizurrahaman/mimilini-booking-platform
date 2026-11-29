@@ -24,6 +24,7 @@ export const BOOKING_STATUS_VALUES = Object.values(BOOKING_STATUS)
 
 export const PAYMENT_STAGE_STATUS = {
   PENDING: 'pending',
+  PROCESSING: 'processing',
   CAPTURED: 'captured',
   FAILED: 'failed',
   REFUNDED: 'refunded',

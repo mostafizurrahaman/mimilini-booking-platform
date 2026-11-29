@@ -6196,6 +6196,8 @@ const getAllBookingsAdmin = async (query: {
       paymentStatus = b.depositForfeited ? 'Partial Refund' : 'Refunded'
     } else if (b.balancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
       paymentStatus = 'Paid'
+    } else if (b.balancePayment?.status === PAYMENT_STAGE_STATUS.PROCESSING) {
+      paymentStatus = 'Processing Balance'
     } else if (b.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
       paymentStatus = 'Partial (20% Paid)'
     }
