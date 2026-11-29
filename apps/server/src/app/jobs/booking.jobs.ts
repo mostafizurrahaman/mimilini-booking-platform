@@ -30,14 +30,26 @@ export const process24HourBalancePayments = async () => {
   try {
     const now = new Date()
     const in24Hours = moment().add(24, 'hours').toDate()
+    const staleProcessingThreshold = moment().subtract(10, 'minutes').toDate()
 
     const pendingBookings = await Booking.find({
       status: { $in: [BOOKING_STATUS.CONFIRMED, BOOKING_STATUS.RESCHEDULED] },
-      'balancePayment.status': PAYMENT_STAGE_STATUS.PENDING,
-      'balancePayment.amount': { $gt: 0 },
       $or: [
-        { 'balancePayment.dueDate': { $lte: now } },
-        { 'balancePayment.dueDate': null, bookingDate: { $lte: in24Hours } },
+        { 'balancePayment.status': PAYMENT_STAGE_STATUS.PENDING },
+        // Recover any zombie processing bookings if a process crashed more than 10 mins ago
+        {
+          'balancePayment.status': PAYMENT_STAGE_STATUS.PROCESSING,
+          'balancePayment.paidAt': { $lte: staleProcessingThreshold },
+        },
+      ],
+      'balancePayment.amount': { $gt: 0 },
+      $and: [
+        {
+          $or: [
+            { 'balancePayment.dueDate': { $lte: now } },
+            { 'balancePayment.dueDate': null, bookingDate: { $lte: in24Hours } },
+          ],
+        },
       ],
     })
 
@@ -47,7 +59,33 @@ export const process24HourBalancePayments = async () => {
       `[Cron: 24h Balance Auto-Charge] Processing ${pendingBookings.length} bookings due for 80% balance capture.`
     )
 
-    for (const booking of pendingBookings) {
+    for (const rawBooking of pendingBookings) {
+      // 🔒 Atomic Lock: ensure only one cluster/instance processes this booking
+      const booking = await Booking.findOneAndUpdate(
+        {
+          _id: rawBooking._id,
+          $or: [
+            { 'balancePayment.status': PAYMENT_STAGE_STATUS.PENDING },
+            {
+              'balancePayment.status': PAYMENT_STAGE_STATUS.PROCESSING,
+              'balancePayment.paidAt': { $lte: staleProcessingThreshold },
+            },
+          ],
+        },
+        {
+          $set: {
+            'balancePayment.status': PAYMENT_STAGE_STATUS.PROCESSING,
+            'balancePayment.paidAt': new Date(),
+          },
+        },
+        { new: true }
+      )
+
+      if (!booking) {
+        // Already picked up and locked by another concurrent runner
+        continue
+      }
+
       if (!booking.stripePaymentMethodId) {
         booking.balancePayment.status = PAYMENT_STAGE_STATUS.FAILED
         booking.balancePayment.rectificationDeadline = moment().add(2, 'hours').toDate()
@@ -82,7 +120,9 @@ export const process24HourBalancePayments = async () => {
           piParams.customer = booking.stripeCustomerId
         }
 
-        const paymentIntent = await stripe.paymentIntents.create(piParams)
+        const paymentIntent = await stripe.paymentIntents.create(piParams, {
+          idempotencyKey: `auto_balance_${booking.bookingNumber}`,
+        })
 
         if (paymentIntent.status === 'succeeded') {
           let stripeReceiptUrl: string | null = null
@@ -288,6 +328,30 @@ export const processExpiredRectificationCancellations = async () => {
     )
 
     for (const booking of expiredBookings) {
+      // Atomic guard: only one worker transitions the status
+      const updatedBooking = await Booking.findOneAndUpdate(
+        {
+          _id: booking._id,
+          status: { $in: [BOOKING_STATUS.CONFIRMED, BOOKING_STATUS.RESCHEDULED] },
+          'balancePayment.status': PAYMENT_STAGE_STATUS.FAILED,
+        },
+        {
+          $set: {
+            status: BOOKING_STATUS.CANCELLED,
+            cancellationReason:
+              'Non-payment of remaining 80% balance within 2-hour rectification window',
+            cancelledAt: now,
+            cancelledByRole: 'system',
+            'initialPayment.status': PAYMENT_STAGE_STATUS.REFUNDED,
+          },
+        },
+        { new: true }
+      )
+
+      if (!updatedBooking) {
+        continue
+      }
+
       const depositPaid = booking.initialPayment?.amount || 0
       const stripeFee = booking.stripeInitialFee || 0
       const refundCreditAmount = round2(Math.max(0, depositPaid - stripeFee))
@@ -314,14 +378,10 @@ export const processExpiredRectificationCancellations = async () => {
         })
       }
 
-      booking.status = BOOKING_STATUS.CANCELLED
-      booking.cancellationReason =
-        'Non-payment of remaining 80% balance within 2-hour rectification window'
-      booking.cancelledAt = now
-      booking.cancelledByRole = 'system'
-      booking.platformCreditIssued = refundCreditAmount
-      booking.initialPayment.status = PAYMENT_STAGE_STATUS.REFUNDED
-      await booking.save()
+      await Booking.updateOne(
+        { _id: booking._id },
+        { $set: { platformCreditIssued: refundCreditAmount } }
+      )
 
       await bookingServices.recordBookingHistory({
         booking: booking._id,
@@ -332,7 +392,7 @@ export const processExpiredRectificationCancellations = async () => {
         description:
           'Booking was automatically cancelled due to non-payment of remaining 80% balance within the 2-hour rectification window.',
         performedByRole: 'system',
-        note: booking.cancellationReason,
+        note: 'Non-payment of remaining 80% balance within 2-hour rectification window',
       })
 
       try {
@@ -404,6 +464,32 @@ export const processExpiredInitialPaymentBookings = async () => {
     )
 
     for (const booking of expiredBookings) {
+      // Atomic guard: only one worker transitions the status
+      const updatedBooking = await Booking.findOneAndUpdate(
+        {
+          _id: booking._id,
+          status: BOOKING_STATUS.ACCEPTED,
+          'initialPayment.status': { $ne: PAYMENT_STAGE_STATUS.CAPTURED },
+        },
+        {
+          $set: {
+            status: BOOKING_STATUS.CANCELLED,
+            cancellationReason:
+              'Auto-cancelled: Client did not complete initial deposit payment within 1 hour',
+            cancelledAt: now,
+            cancelledByRole: 'system',
+            cancellationFeeCharged: 0,
+            depositForfeited: false,
+            platformCreditIssued: 0,
+          },
+        },
+        { new: true }
+      )
+
+      if (!updatedBooking) {
+        continue
+      }
+
       // Restore platform credit if applied
       if (booking.platformCreditApplied > 0) {
         await walletServices.creditUserWallet({
@@ -416,16 +502,6 @@ export const processExpiredInitialPaymentBookings = async () => {
         })
       }
 
-      booking.status = BOOKING_STATUS.CANCELLED
-      booking.cancellationReason =
-        'Auto-cancelled: Client did not complete initial deposit payment within 1 hour'
-      booking.cancelledAt = now
-      booking.cancelledByRole = 'system'
-      booking.cancellationFeeCharged = 0
-      booking.depositForfeited = false
-      booking.platformCreditIssued = 0
-      await booking.save()
-
       await bookingServices.recordBookingHistory({
         booking: booking._id,
         bookingNumber: booking.bookingNumber,
@@ -435,7 +511,7 @@ export const processExpiredInitialPaymentBookings = async () => {
         description:
           'Booking was automatically cancelled because initial deposit payment was not completed within 1 hour.',
         performedByRole: 'system',
-        note: booking.cancellationReason,
+        note: 'Auto-cancelled: Client did not complete initial deposit payment within 1 hour',
       })
 
       // Notify customer
@@ -741,13 +817,13 @@ export const processExpiredRescheduleRequests = async () => {
         status: booking.status,
         milestone: BOOKING_TIMELINE_MILESTONE.RESCHEDULED,
         title: 'Reschedule Request Expired',
-        description: `Reschedule request expired (${expireReason}). Original appointment on ${moment(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime} remains in place.`,
+        description: `Reschedule request expired (${expireReason}). Original appointment on ${moment.utc(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime} remains in place.`,
         performedByRole: 'system',
         note: expireReason,
       })
 
       // Notify both parties
-      const apptFormatted = `${moment(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime}`
+      const apptFormatted = `${moment.utc(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime}`
       try {
         await Promise.all([
           notificationServices.sendNotification({

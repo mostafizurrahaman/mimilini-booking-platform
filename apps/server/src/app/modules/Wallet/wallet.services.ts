@@ -74,12 +74,28 @@ const creditUserWallet = async (params: ICreditWalletParams) => {
     throw new AppError(httpStatus.BAD_REQUEST, 'Credit amount must be greater than zero')
   }
 
-  const wallet = await getOrCreateUserWallet(userId, userRole)
-  const balanceBefore = wallet.balance
-  const balanceAfter = Math.round((balanceBefore + amount + Number.EPSILON) * 100) / 100
+  // Ensure wallet exists
+  await getOrCreateUserWallet(userId, userRole)
 
-  wallet.balance = balanceAfter
+  const roundedAmount = Math.round((amount + Number.EPSILON) * 100) / 100
+
+  // Atomic update to avoid race conditions on concurrent balance modifications
+  const wallet = await Wallet.findOneAndUpdate(
+    { user: userId },
+    { $inc: { balance: roundedAmount } },
+    { new: true }
+  )
+
+  if (!wallet) {
+    throw new AppError(httpStatus.INTERNAL_SERVER_ERROR, 'Failed to update user wallet balance')
+  }
+
+  // Normalize floating point precision
+  wallet.balance = Math.round((wallet.balance + Number.EPSILON) * 100) / 100
   await wallet.save()
+
+  const balanceAfter = wallet.balance
+  const balanceBefore = Math.round((balanceAfter - roundedAmount + Number.EPSILON) * 100) / 100
 
   // Calculate expiry date if applicable (e.g. CANCELLATION_CREDIT or ARTIST_COMPENSATION)
   let expiresAt: Date | undefined
@@ -133,19 +149,29 @@ const debitUserWallet = async (params: IDebitWalletParams) => {
     throw new AppError(httpStatus.BAD_REQUEST, 'Debit amount must be greater than zero')
   }
 
-  const wallet = await Wallet.findOne({ user: userId })
-  if (!wallet || wallet.balance < amount) {
+  const roundedAmount = Math.round((amount + Number.EPSILON) * 100) / 100
+
+  // Atomic conditional debit to prevent negative balance and concurrency race conditions
+  const wallet = await Wallet.findOneAndUpdate(
+    { user: userId, balance: { $gte: roundedAmount } },
+    { $inc: { balance: -roundedAmount } },
+    { new: true }
+  )
+
+  if (!wallet) {
+    const currentWallet = await Wallet.findOne({ user: userId })
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      `Insufficient platform wallet credit. Available: $${wallet?.balance || 0} AUD, requested: $${amount} AUD`
+      `Insufficient platform wallet credit. Available: $${currentWallet?.balance || 0} AUD, requested: $${amount} AUD`
     )
   }
 
-  const balanceBefore = wallet.balance
-  const balanceAfter = Math.round((balanceBefore - amount + Number.EPSILON) * 100) / 100
-
-  wallet.balance = balanceAfter
+  // Normalize floating point precision
+  wallet.balance = Math.round((wallet.balance + Number.EPSILON) * 100) / 100
   await wallet.save()
+
+  const balanceAfter = wallet.balance
+  const balanceBefore = Math.round((balanceAfter + roundedAmount + Number.EPSILON) * 100) / 100
 
   const ledgerPayload: any = {
     wallet: wallet._id,

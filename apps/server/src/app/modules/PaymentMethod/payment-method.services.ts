@@ -237,12 +237,20 @@ const deletePaymentMethodById = async (user: IUserDoc, id: string) => {
       $or: [
         {
           'initialPayment.status': {
-            $in: [PAYMENT_STAGE_STATUS.PENDING, PAYMENT_STAGE_STATUS.FAILED],
+            $in: [
+              PAYMENT_STAGE_STATUS.PENDING,
+              PAYMENT_STAGE_STATUS.PROCESSING,
+              PAYMENT_STAGE_STATUS.FAILED,
+            ],
           },
         },
         {
           'balancePayment.status': {
-            $in: [PAYMENT_STAGE_STATUS.PENDING, PAYMENT_STAGE_STATUS.FAILED],
+            $in: [
+              PAYMENT_STAGE_STATUS.PENDING,
+              PAYMENT_STAGE_STATUS.PROCESSING,
+              PAYMENT_STAGE_STATUS.FAILED,
+            ],
           },
         },
       ],

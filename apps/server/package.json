@@ -5,6 +5,7 @@
   "main": "./src/server.ts",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
+    "test:unit": "tsx --test ./src/app/modules/Booking/__tests__/booking.financials.test.ts",
     "dev": "cross-env NODE_ENV=development tsx --watch  ./src/server.ts",
     "build": "tsc",
     "prod:dev": "cross-env NODE_ENV=production tsx --watch  ./src/server.ts",

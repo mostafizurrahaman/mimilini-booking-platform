@@ -2,6 +2,7 @@ import {
   PlatformSettings,
   DEFAULT_PLATFORM_SETTINGS,
   PLATFORM_SETTINGS_SINGLETON_KEY,
+  clearPlatformSettingsCache,
   type IUser,
 } from '@repo/db'
 import httpStatus from 'http-status'
@@ -113,6 +114,9 @@ const updatePlatformSettings = async (
   if (!result) {
     throw new AppError(httpStatus.NOT_FOUND, 'Platform settings not found')
   }
+
+  // Invalidate in-memory cache so subsequent reads pick up fresh settings immediately
+  clearPlatformSettingsCache()
 
   return result
 }
