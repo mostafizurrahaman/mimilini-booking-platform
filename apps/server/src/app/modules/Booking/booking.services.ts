@@ -4,6 +4,7 @@ import {
   Account,
   Address,
   ArtistBlockedDate,
+  BLOCKED_DATE_TYPES,
   ArtistProfile,
   ArtistServices,
   AuthStatus,
@@ -492,6 +493,27 @@ const publicCheckoutPreview = async (input: IPublicCheckoutPreviewInput) => {
 }
 
 /**
+ * Ensures the given YYYY-MM-DD calendar date is not blocked by the artist.
+ */
+const assertDateNotBlockedByArtist = async (
+  artistId: any,
+  dateStr: string,
+  customMessage?: string
+) => {
+  const blockedDate = await ArtistBlockedDate.findOne({
+    user: artistId,
+    date: dateStr,
+  })
+  if (blockedDate) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      customMessage ||
+        `The professional is unavailable on this date (${blockedDate.reason || 'Blocked date'}).`
+    )
+  }
+}
+
+/**
  * Create a new booking, apply promo/wallet, charge 20% deposit and vault card
  */
 const createBooking = async (user: IUser, input: ICreateBookingInput) => {
@@ -573,6 +595,13 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
   const endMoment = startMoment.clone().add(duration, 'minutes')
   const endTime = endMoment.format('HH:mm')
   const appointmentDate = startMoment.clone().startOf('day').toDate()
+
+  // 1b. Reject if the artist has blocked this date
+  await assertDateNotBlockedByArtist(
+    input.artist,
+    startMoment.format('YYYY-MM-DD'),
+    'This professional is unavailable on the selected date.'
+  )
 
   // 2. Check artist schedule settings (minNotice, maxBookingPerDay, isQuickBookingEnabled)
   const availability = await Availability.findOne({ user: input.artist })
@@ -1863,6 +1892,23 @@ const artistCancelBooking = async (
   booking.platformCreditIssued = refundCreditAmount
   await booking.save()
 
+  // Auto-block the appointment date for the artist so the day's slots become unavailable
+  if (booking.cancelledByRole === 'artist') {
+    const artistUserIdForBlock = (booking.artist as any)?._id || booking.artist
+    await ArtistBlockedDate.findOneAndUpdate(
+      { user: artistUserIdForBlock, date: appointmentDateStr },
+      {
+        $setOnInsert: {
+          user: artistUserIdForBlock,
+          date: appointmentDateStr,
+          reason: BLOCKED_DATE_TYPES.OTHER,
+          note: `Auto-blocked after cancelling confirmed booking #${booking.bookingNumber}`,
+        },
+      },
+      { upsert: true, new: true }
+    )
+  }
+
   // Generate and save Credit Note PDF for professional cancellation
   try {
     const cnUrl = await generateAndSaveCreditNotePdf(
@@ -1892,13 +1938,11 @@ const artistCancelBooking = async (
       ? `Client received $${refundCreditAmount} Platform Credit ($${totalPaid} minus $${totalTransactionFee} Platform processing fee).`
       : 'No payment had been charged to the client.'
 
-  let timeframeLabel = 'more than 14 days in advance'
+  let timeframeLabel = '14 or more days in advance'
   if (hoursUntilAppointment <= 48) {
     timeframeLabel = 'within 48 hours of appointment'
-  } else if (hoursUntilAppointment < 7 * 24) {
-    timeframeLabel = 'between 48 hours and 7 days of appointment'
-  } else if (hoursUntilAppointment <= 14 * 24) {
-    timeframeLabel = 'between 7 and 13 days of appointment'
+  } else if (hoursUntilAppointment < 14 * 24) {
+    timeframeLabel = 'between 48 hours and 13 days of appointment'
   }
 
   const artistCancelMessage = isSuspended
@@ -4016,20 +4060,11 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
       )
     }
 
-    const isBlocked = await ArtistBlockedDate.findOne({
-      artist: booking.artist,
-      date: appointmentDate,
-      $or: [
-        { isFullDay: true },
-        { startTime: { $lt: booking.endTime }, endTime: { $gt: booking.startTime } },
-      ],
-    })
-    if (isBlocked) {
-      throw new AppError(
-        httpStatus.CONFLICT,
-        'This time slot conflicts with your blocked schedule'
-      )
-    }
+    await assertDateNotBlockedByArtist(
+      booking.artist,
+      appointmentDateStr,
+      'This time slot conflicts with your blocked schedule'
+    )
 
     const customerId = (booking.customer as any)?._id || booking.customer
     const customerUser = await User.findById(customerId)
@@ -4799,16 +4834,7 @@ const requestReschedule = async (
   }
 
   // 3. Artist Blocked Date check
-  const blockedDate = await ArtistBlockedDate.findOne({
-    user: booking.artist,
-    date: payload.newDate,
-  })
-  if (blockedDate) {
-    throw new AppError(
-      httpStatus.CONFLICT,
-      `The professional is unavailable on this date (${blockedDate.reason || 'Blocked date'}).`
-    )
-  }
+  await assertDateNotBlockedByArtist(booking.artist, payload.newDate)
 
   // 4. Artist Weekly Working Hours, Breaks, Vacation & Limit checks
   const availability = await Availability.findOne({ user: booking.artist })
@@ -5093,23 +5119,11 @@ const respondReschedule = async (
       )
     }
 
-    const isBlocked = await ArtistBlockedDate.findOne({
-      artist: booking.artist,
-      date: booking.rescheduleRequest.newDate,
-      $or: [
-        { isFullDay: true },
-        {
-          startTime: { $lt: booking.rescheduleRequest.newEndTime },
-          endTime: { $gt: booking.rescheduleRequest.newStartTime },
-        },
-      ],
-    })
-    if (isBlocked) {
-      throw new AppError(
-        httpStatus.CONFLICT,
-        'Cannot accept reschedule: This time slot conflicts with the professional blocked schedule.'
-      )
-    }
+    await assertDateNotBlockedByArtist(
+      booking.artist,
+      moment.utc(booking.rescheduleRequest.newDate).format('YYYY-MM-DD'),
+      'Cannot accept reschedule: This time slot conflicts with the professional blocked schedule.'
+    )
 
     booking.bookingDate = booking.rescheduleRequest.newDate
     booking.startTime = booking.rescheduleRequest.newStartTime
