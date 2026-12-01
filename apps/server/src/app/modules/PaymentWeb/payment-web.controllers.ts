@@ -270,10 +270,21 @@ export const renderPaymentSuccess = (req: Request, res: Response) => {
     </div>
 
     <div class="actions">
-      <button type="button" class="btn btn-primary" onclick="window.close()">
-        Close Window
-      </button>
+      <a href="stunneralert://payment-result?status=success${refNumber ? `&ref=${refNumber}` : ''}" class="btn btn-primary" onclick="handleDeepLink(event, this.href)">
+        Return Home
+      </a>
     </div>
+
+    <script>
+      function handleDeepLink(e, url) {
+        e.preventDefault();
+        // Attempt deep link into native app, fallback to website if not on mobile
+        window.location.href = url;
+        setTimeout(function() {
+          window.location.href = 'https://stunneralert.com.au';
+        }, 1500);
+      }
+    </script>
   `
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
@@ -334,10 +345,21 @@ export const renderPaymentCancel = (req: Request, res: Response) => {
     </div>
 
     <div class="actions">
-      <button type="button" class="btn btn-primary" onclick="window.close()">
-        Close Window
-      </button>
+      <a href="stunneralert://payment-result?status=cancelled" class="btn btn-primary" onclick="handleDeepLink(event, this.href)">
+        Return Home
+      </a>
     </div>
+
+    <script>
+      function handleDeepLink(e, url) {
+        e.preventDefault();
+        // Attempt deep link into native app, fallback to website if not on mobile
+        window.location.href = url;
+        setTimeout(function() {
+          window.location.href = 'https://stunneralert.com.au';
+        }, 1500);
+      }
+    </script>
   `
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
