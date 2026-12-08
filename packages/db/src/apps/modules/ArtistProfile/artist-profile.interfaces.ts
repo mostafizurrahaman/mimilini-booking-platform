@@ -19,6 +19,7 @@ export interface IArtistProfile {
   isGstRegistered: boolean,
   businessAddress: string
   yearOfExperience: number
+  professionalTitle?: string | null | undefined
   professionalBio: string
 
 

@@ -119,6 +119,7 @@ export interface IBooking {
   clientNotes?: string | null | undefined
   artistNotes?: string | null | undefined
   adminNotes?: string | null | undefined
+  isReminderSent?: boolean | undefined
 
   createdAt?: Date | undefined
   updatedAt?: Date | undefined

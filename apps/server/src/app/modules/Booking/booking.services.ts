@@ -1,5 +1,6 @@
 import { notificationServices } from '../Notification/notification.services'
 import { emitBookingStatusUpdate } from '../Chat/chat.socket'
+import { sendBookingConfirmationEmail, sendProfessionalSummaryEmail } from './booking.emails'
 import {
   Account,
   Address,
@@ -1122,6 +1123,10 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
   }
 
   emitBookingStatusUpdate(booking)
+
+  if (isQuickBooking) {
+    void sendBookingConfirmationEmail(booking)
+  }
 
   return {
     booking,
@@ -3946,6 +3951,8 @@ const executeInitialDepositPayment = async ({
     performedByRole: 'customer',
   })
 
+  void sendBookingConfirmationEmail(booking)
+
   return {
     success: true,
     booking,
@@ -4410,6 +4417,8 @@ const declineBooking = async (user: IUser, bookingId: string, reason?: string) =
 
   emitBookingStatusUpdate(booking)
 
+  void sendProfessionalSummaryEmail(booking)
+
   return booking
 }
 
@@ -4534,6 +4543,8 @@ const completeBooking = async (
   }
 
   emitBookingStatusUpdate(booking)
+
+  void sendProfessionalSummaryEmail(booking)
 
   return booking
 }

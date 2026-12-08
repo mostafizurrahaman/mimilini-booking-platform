@@ -44,9 +44,10 @@ const envSchema = z.object({
 
   // JWT
   ACCESS_TOKEN_SECRET: z.string().min(10),
-  ACCESS_TOKEN_EXPIRES: z.string(),
+  ACCESS_TOKEN_EXPIRES: z.string().default('15m'),
   REFRESH_TOKEN_SECRET: z.string().min(10),
-  REFRESH_TOKEN_EXPIRES: z.string(),
+  REFRESH_TOKEN_EXPIRES: z.string().default('1d'),
+  REFRESH_TOKEN_EXPIRES_REMEMBER_ME: z.string().default('365d'),
   RESET_TOKEN_SECRET: z.string().min(10),
   RESET_TOKEN_EXPIRES: z.string(),
 
@@ -139,6 +140,7 @@ const configs = {
     refreshToken: {
       secret: env.REFRESH_TOKEN_SECRET,
       expiresIn: env.REFRESH_TOKEN_EXPIRES,
+      rememberMeExpiresIn: env.REFRESH_TOKEN_EXPIRES_REMEMBER_ME,
     },
     resetToken: {
       secret: env.RESET_TOKEN_SECRET,

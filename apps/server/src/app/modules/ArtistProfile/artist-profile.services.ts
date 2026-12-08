@@ -64,6 +64,7 @@ export const createArtistProfile = async (
     city,
     state,
     postalCode,
+    professionalTitle,
     professionalBio,
     yearOfExperience,
     instagram,
@@ -185,6 +186,7 @@ export const createArtistProfile = async (
           isGstRegistered,
           businessAddress,
           yearOfExperience,
+          ...(professionalTitle ? { professionalTitle: professionalTitle.trim() } : {}),
           professionalBio: professionalBio!,
 
           // Verification uploads
@@ -251,6 +253,7 @@ const updateArtistProfile = async (
 ) => {
   const {
     name,
+    professionalTitle,
     professionalBio,
     businessAddress,
     latitude,
@@ -402,6 +405,11 @@ const updateArtistProfile = async (
     // --------------------------------------------------
     // Update Artist Profile fields
     // --------------------------------------------------
+
+    if (professionalTitle !== undefined) {
+      artistProfile.professionalTitle =
+        professionalTitle?.trim() || 'Professional Beauty Specialist'
+    }
 
     if (professionalBio !== undefined) {
       artistProfile.professionalBio = professionalBio
@@ -2262,7 +2270,7 @@ const getArtistDetails = async (
       years: artistProfile.yearOfExperience || 0,
       yearsText: `${artistProfile.yearOfExperience || 0} YRS`,
       title: 'Years of Experience',
-      subtitle: 'Professional Beauty Specialist',
+      subtitle: artistProfile.professionalTitle || 'Professional Beauty Specialist',
       bio: artistProfile.professionalBio || '',
       specialties,
     },

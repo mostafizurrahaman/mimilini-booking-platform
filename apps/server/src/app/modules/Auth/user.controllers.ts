@@ -44,12 +44,12 @@ const verifySignupOTP = catchAsync(async (req, res) => {
 
 // 4. Login user:
 const login = catchAsync(async (req, res) => {
-  const result = await AuthServices.login(req.body)
+  const { refreshTokenMaxAgeMs, ...result } = await AuthServices.login(req.body)
 
   setCookie(res, 'refreshToken', result.refreshToken, {
     httpOnly: true,
     secure: configs.nodeEnv === 'production',
-    maxAge: 365 * 24 * 60 * 60 * 1000, // 365 days
+    maxAge: refreshTokenMaxAgeMs,
     sameSite: 'lax',
     path: '/',
   })
@@ -64,12 +64,12 @@ const login = catchAsync(async (req, res) => {
 
 // 4.1. Artist Login:
 const artistLogin = catchAsync(async (req, res) => {
-  const result = await AuthServices.artistLogin(req.body)
+  const { refreshTokenMaxAgeMs, ...result } = await AuthServices.artistLogin(req.body)
 
   setCookie(res, 'refreshToken', result.refreshToken, {
     httpOnly: true,
     secure: configs.nodeEnv === 'production',
-    maxAge: 365 * 24 * 60 * 60 * 1000, // 365 days
+    maxAge: refreshTokenMaxAgeMs,
     sameSite: 'lax',
     path: '/',
   })
@@ -84,12 +84,12 @@ const artistLogin = catchAsync(async (req, res) => {
 
 // 4.2. Admin Login
 const adminLogin = catchAsync(async (req, res) => {
-  const result = await AuthServices.adminLogin(req.body)
+  const { refreshTokenMaxAgeMs, ...result } = await AuthServices.adminLogin(req.body)
 
   setCookie(res, 'refreshToken', result.refreshToken, {
     httpOnly: true,
     secure: configs.nodeEnv === 'production',
-    maxAge: 365 * 24 * 60 * 60 * 1000, // 365 days
+    maxAge: refreshTokenMaxAgeMs,
     sameSite: 'lax',
     path: '/',
   })
@@ -226,7 +226,15 @@ const updateUserStatusByID = catchAsync(async (req, res) => {
 const refreshToken = catchAsync(async (req, res) => {
   const token = req.cookies?.refreshToken || req.body?.refreshToken
 
-  const result = await AuthServices.refreshToken(token)
+  const { refreshTokenMaxAgeMs, ...result } = await AuthServices.refreshToken(token)
+
+  setCookie(res, 'refreshToken', result.refreshToken, {
+    httpOnly: true,
+    secure: configs.nodeEnv === 'production',
+    maxAge: refreshTokenMaxAgeMs,
+    sameSite: 'lax',
+    path: '/',
+  })
 
   sendResponse(res, {
     success: true,
@@ -240,9 +248,10 @@ const refreshToken = catchAsync(async (req, res) => {
 // 14. Logout :
 const logout = catchAsync(async (req, res) => {
   const fcmToken = req.body?.fcmToken
+  const token = req.cookies?.refreshToken || req.body?.refreshToken
   const userId = req.user?._id
 
-  await AuthServices.logout(userId ? String(userId) : undefined, fcmToken)
+  await AuthServices.logout(userId ? String(userId) : undefined, fcmToken, token)
 
   res.clearCookie('refreshToken', {
     httpOnly: true,

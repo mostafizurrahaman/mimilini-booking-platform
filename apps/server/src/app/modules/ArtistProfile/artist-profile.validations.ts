@@ -63,6 +63,7 @@ const createArtistProfileBodySchema = z
     isGstRegistered: requiredStrBoolean("GST registered").optional().default(false),
     businessAddress: requiredString('Business address'),
     yearOfExperience: positiveNumber('Years of experience'),
+    professionalTitle: emptyStringToUndefined,
     professionalBio: optionalBioSchema,
     latitude: z.coerce
       .number()
@@ -103,6 +104,7 @@ const createArtistProfileSchema = z.object({
 const updateArtistProfileBodySchema = z
   .object({
     name: optionalString('Name'),
+    professionalTitle: emptyStringToUndefined,
     professionalBio: optionalBioSchema,
     phone: requiredString('Phone')
       .regex(
