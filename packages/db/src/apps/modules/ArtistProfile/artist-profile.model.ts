@@ -42,6 +42,11 @@ const artistProfileSchema = new Schema<IArtistProfileDoc>(
       min: 0,
       default: 0,
     },
+    professionalTitle: {
+      type: String,
+      trim: true,
+      default: 'Professional Beauty Specialist',
+    },
     professionalBio: {
       type: String,
     },

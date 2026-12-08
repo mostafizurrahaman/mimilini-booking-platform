@@ -1,4 +1,5 @@
 export * from './User'
+export * from './RefreshToken'
 export * from './Otp'
 export * from './ArtistProfile'
 export * from './Category'

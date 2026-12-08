@@ -1,3 +1,6 @@
 export * from './welcome'
 export * from './reset-password-otp'
 export * from './signup-otp'
+export * from './booking-confirmation'
+export * from './booking-reminder'
+export * from './professional-summary-invoice'

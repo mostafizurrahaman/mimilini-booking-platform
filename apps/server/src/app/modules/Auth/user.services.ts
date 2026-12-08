@@ -1,5 +1,6 @@
 import { notificationServices } from '../Notification/notification.services'
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import crypto from 'crypto'
 import {
   Account,
   accountStatus,
@@ -8,6 +9,8 @@ import {
   AuthStatus,
   Otp,
   otpTypes,
+  RefreshToken,
+  REVIEW_MODERATION_STATUS,
   User,
   verificationStatus,
   type IUser,
@@ -31,6 +34,7 @@ import {
   createToken,
   generateOtp,
   hashPassword,
+  parseDurationToMs,
   verifyToken,
   type IJwtUserPayload,
 } from '@repo/shared'
@@ -299,9 +303,69 @@ const verifySignupOTP = async (payload: IVerifySignupOtpType) => {
   await user.save()
 }
 
+const hashRefreshToken = (token: string): string =>
+  crypto.createHash('sha256').update(token).digest('hex')
+
+const buildJwtPayload = (user: IUser): IJwtUserPayload => ({
+  _id: user._id?.toString(),
+  email: user.email,
+  name: user.name,
+  profileImage: user.profileImage as string,
+  status: user.status,
+  role: user.role,
+})
+
+const issueAuthTokens = async (
+  user: IUser,
+  options: {
+    rememberMe?: boolean
+    deviceType?: string | null
+    deviceName?: string | null
+  } = {}
+) => {
+  const rememberMe = Boolean(options.rememberMe)
+  const basePayload = buildJwtPayload(user)
+
+  const accessToken = createToken(
+    basePayload,
+    configs.jwt.accessToken.secret,
+    configs.jwt.accessToken.expiresIn
+  )
+
+  const refreshExpiresIn = rememberMe
+    ? configs.jwt.refreshToken.rememberMeExpiresIn
+    : configs.jwt.refreshToken.expiresIn
+  const refreshTokenMaxAgeMs = parseDurationToMs(refreshExpiresIn)
+
+  // Include a unique jti so concurrent/rapid rotations never produce identical token hashes
+  const refreshToken = createToken(
+    { ...basePayload, jti: crypto.randomUUID() },
+    configs.jwt.refreshToken.secret,
+    refreshExpiresIn
+  )
+
+  const tokenHash = hashRefreshToken(refreshToken)
+  await RefreshToken.create({
+    user: user._id,
+    tokenHash,
+    rememberMe,
+    expiresAt: new Date(Date.now() + refreshTokenMaxAgeMs),
+    deviceType: options.deviceType ?? null,
+    deviceName: options.deviceName ?? null,
+  })
+
+  return {
+    accessToken,
+    refreshToken,
+    tokenHash,
+    refreshTokenMaxAgeMs,
+    rememberMe,
+  }
+}
+
 // 4. Login (Customer) :
 const login = async (payload: ILoginType) => {
-  const { email, password } = payload
+  const { email, password, rememberMe } = payload
 
   // 1. check user
   const user = await User.findOne({ email }).select('+passwordHash')
@@ -337,31 +401,13 @@ const login = async (payload: ILoginType) => {
     throw new AppError(httpStatus.BAD_REQUEST, 'Credential not matched!')
   }
 
-  // 6. Prepare jwt payload:
-  const jwtPayload: IJwtUserPayload = {
-    _id: user._id?.toString(),
-    email: user?.email,
-    name: user?.name,
-    profileImage: user?.profileImage as string,
-    status: user?.status,
-    role: user?.role,
-  }
+  // 6. Issue access & refresh tokens (DB-backed)
+  const { accessToken, refreshToken, refreshTokenMaxAgeMs } = await issueAuthTokens(user, {
+    rememberMe,
+    deviceType: payload.deviceType ?? null,
+    deviceName: payload.deviceName ?? null,
+  })
 
-  // 7. Generate access token :
-  const accessToken = createToken(
-    jwtPayload,
-    configs.jwt.accessToken.secret,
-    configs.jwt.accessToken.expiresIn
-  )
-
-  // 8. Generate refresh token
-  const refreshToken = createToken(
-    jwtPayload,
-    configs.jwt.refreshToken.secret,
-    configs.jwt.refreshToken.expiresIn
-  )
-
-  
   if (payload.fcmToken) {
     await notificationServices.registerFcmToken(user._id, {
       fcmToken: payload.fcmToken,
@@ -373,6 +419,8 @@ const login = async (payload: ILoginType) => {
   return {
     refreshToken,
     accessToken,
+    rememberMe: Boolean(rememberMe),
+    refreshTokenMaxAgeMs,
     isOtpVerified: user.isOtpVerified,
     isProfileCompleted: user.isProfileCompleted,
     isDocumentVerified: user.verificationStatus === verificationStatus.VERIFIED,
@@ -386,9 +434,9 @@ const login = async (payload: ILoginType) => {
   }
 }
 
-// 4.1. Login (Customer) :
+// 4.1. Login (Artist) :
 const artistLogin = async (payload: ILoginType) => {
-  const { email, password } = payload
+  const { email, password, rememberMe } = payload
 
   // 1. check user
   const user = await User.findOne({ email }).select('+passwordHash')
@@ -424,29 +472,12 @@ const artistLogin = async (payload: ILoginType) => {
     throw new AppError(httpStatus.BAD_REQUEST, 'Credential not matched!')
   }
 
-  // 6. Prepare jwt payload:
-  const jwtPayload: IJwtUserPayload = {
-    _id: user._id?.toString(),
-    email: user?.email,
-    name: user?.name,
-    profileImage: user?.profileImage as string,
-    status: user?.status,
-    role: user?.role,
-  }
-
-  // 7. Generate access token :
-  const accessToken = createToken(
-    jwtPayload,
-    configs.jwt.accessToken.secret,
-    configs.jwt.accessToken.expiresIn
-  )
-
-  // 8. Generate refresh token
-  const refreshToken = createToken(
-    jwtPayload,
-    configs.jwt.refreshToken.secret,
-    configs.jwt.refreshToken.expiresIn
-  )
+  // 6. Issue access & refresh tokens (DB-backed)
+  const { accessToken, refreshToken, refreshTokenMaxAgeMs } = await issueAuthTokens(user, {
+    rememberMe,
+    deviceType: payload.deviceType ?? null,
+    deviceName: payload.deviceName ?? null,
+  })
 
   // ?? Write messages here:
   const message = user?.isProfileCompleted
@@ -480,6 +511,8 @@ const artistLogin = async (payload: ILoginType) => {
     message,
     refreshToken,
     accessToken,
+    rememberMe: Boolean(rememberMe),
+    refreshTokenMaxAgeMs,
     isProfileCompleted: user.isProfileCompleted,
     isDocumentVerified,
     isDocumentVerificationCompleted: isDocumentVerified,
@@ -496,9 +529,9 @@ const artistLogin = async (payload: ILoginType) => {
   }
 }
 
-// 4.1. Login :
+// 4.2. Login (Admin) :
 const adminLogin = async (payload: ILoginType) => {
-  const { email, password } = payload
+  const { email, password, rememberMe } = payload
 
   // 1. check user
   const user = await User.findOne({ email }).select('+passwordHash')
@@ -534,31 +567,13 @@ const adminLogin = async (payload: ILoginType) => {
     throw new AppError(httpStatus.BAD_REQUEST, 'Credential not matched!')
   }
 
-  // 6. Prepare jwt payload:
-  const jwtPayload: IJwtUserPayload = {
-    _id: user._id?.toString(),
-    email: user?.email,
-    name: user?.name,
-    profileImage: user?.profileImage as string,
-    status: user?.status,
-    role: user?.role,
-  }
+  // 6. Issue access & refresh tokens (DB-backed)
+  const { accessToken, refreshToken, refreshTokenMaxAgeMs } = await issueAuthTokens(user, {
+    rememberMe,
+    deviceType: payload.deviceType ?? null,
+    deviceName: payload.deviceName ?? null,
+  })
 
-  // 7. Generate access token :
-  const accessToken = createToken(
-    jwtPayload,
-    configs.jwt.accessToken.secret,
-    configs.jwt.accessToken.expiresIn
-  )
-
-  // 8. Generate refresh token
-  const refreshToken = createToken(
-    jwtPayload,
-    configs.jwt.refreshToken.secret,
-    configs.jwt.refreshToken.expiresIn
-  )
-
-  
   if (payload.fcmToken) {
     await notificationServices.registerFcmToken(user._id, {
       fcmToken: payload.fcmToken,
@@ -570,6 +585,8 @@ const adminLogin = async (payload: ILoginType) => {
   return {
     refreshToken,
     accessToken,
+    rememberMe: Boolean(rememberMe),
+    refreshTokenMaxAgeMs,
     role: user.role,
     email: user.email,
     isTwoFactorEnabled: user.isTwoFactorEnabled,
@@ -791,6 +808,9 @@ const resetPassword = async (resetToken: string, payload: IResetPasswordOtpType)
     }
   )
 
+  // Revoke all active refresh tokens on password reset
+  await RefreshToken.updateMany({ user: user._id, revokedAt: null }, { revokedAt: new Date() })
+
   return
 }
 
@@ -827,6 +847,9 @@ const changedPassword = async (userInfo: IUser, payload: IChangedPasswordType) =
       runValidators: true,
     }
   )
+
+  // Revoke all active refresh tokens on password change
+  await RefreshToken.updateMany({ user: user._id, revokedAt: null }, { revokedAt: new Date() })
 }
 
 // 10. Get me :
@@ -855,6 +878,9 @@ const getMe = async (user: IUser) => {
                 abn: '$abn',
                 businessAddress: { $ifNull: ['$businessAddress', null] },
                 yearOfExperience: { $ifNull: ['$yearOfExperience', null] },
+                professionalTitle: {
+                  $ifNull: ['$professionalTitle', 'Professional Beauty Specialist'],
+                },
                 professionalBio: { $ifNull: ['$professionalBio', null] },
                 drivingLicenseFrontSide: { $ifNull: ['$drivingLicenseFrontSide', null] },
                 drivingLicenseBackSide: { $ifNull: ['$drivingLicenseBackSide', null] },
@@ -886,6 +912,35 @@ const getMe = async (user: IUser) => {
         },
       },
       {
+        $lookup: {
+          from: 'reviews',
+          let: { artistId: '$_id' },
+          as: 'reviewStats',
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$artist', '$$artistId'] },
+                isActive: true,
+                moderationStatus: REVIEW_MODERATION_STATUS.APPROVED,
+              },
+            },
+            {
+              $group: {
+                _id: null,
+                avgRating: { $avg: '$rating' },
+                reviewsCount: { $sum: 1 },
+              },
+            },
+          ],
+        },
+      },
+      {
+        $unwind: {
+          path: '$reviewStats',
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
         $project: {
           _id: '$_id',
           name: '$name',
@@ -900,6 +955,8 @@ const getMe = async (user: IUser) => {
           isProfileCompleted: { $ifNull: ['$isProfileCompleted', null] },
           isStripeConnected: { $ifNull: ['$isStripeConnected', false] },
           isStripeConnectCompleted: { $ifNull: ['$isStripeConnected', false] },
+          rating: { $round: [{ $ifNull: ['$reviewStats.avgRating', 0] }, 1] },
+          reviewsCount: { $ifNull: ['$reviewStats.reviewsCount', 0] },
           artistProfile: '$artistProfile',
           createdAt: '$createdAt',
           updatedAt: '$updatedAt',
@@ -1173,7 +1230,7 @@ const updateUserStatusIntoDB = async (
   return null
 }
 
-// 13. Refresh token:
+// 13. Refresh token (with DB verification & rotation):
 const refreshToken = async (token: string) => {
   if (!token) {
     throw new AppError(httpStatus.UNAUTHORIZED, 'Token is required!')
@@ -1184,6 +1241,29 @@ const refreshToken = async (token: string) => {
 
   if (!decodedData._id || !decodedData.iat) {
     throw new AppError(httpStatus.UNAUTHORIZED, 'Invalid refresh token.')
+  }
+
+  const tokenHash = hashRefreshToken(token)
+  const storedToken = await RefreshToken.findOne({ tokenHash })
+
+  if (!storedToken) {
+    throw new AppError(httpStatus.UNAUTHORIZED, 'Refresh token not recognized or expired.')
+  }
+
+  // Reuse detection: if an already-revoked token is presented, revoke all sessions for this user
+  if (storedToken.revokedAt) {
+    await RefreshToken.updateMany(
+      { user: storedToken.user, revokedAt: null },
+      { revokedAt: new Date() }
+    )
+    throw new AppError(
+      httpStatus.UNAUTHORIZED,
+      'Refresh token has already been used or revoked. Please log in again.'
+    )
+  }
+
+  if (storedToken.expiresAt <= new Date()) {
+    throw new AppError(httpStatus.UNAUTHORIZED, 'Refresh token has expired. Please log in again.')
   }
 
   const user = await User.findById(decodedData._id)
@@ -1213,36 +1293,54 @@ const refreshToken = async (token: string) => {
     )
 
     if (isTokenStale) {
+      await RefreshToken.updateMany({ user: user._id, revokedAt: null }, { revokedAt: new Date() })
       throw new AppError(httpStatus.UNAUTHORIZED, 'Your session has expired. Please log in again.')
     }
   }
 
-  const jwtPayload: IJwtUserPayload = {
-    _id: user._id.toString(),
-    email: user.email,
-    name: user.name,
-    role: user.role,
-    profileImage: user.profileImage!,
-    status: user.status,
-  }
+  // Rotate: issue a fresh access + refresh token pair preserving rememberMe tier
+  const rotated = await issueAuthTokens(user, {
+    rememberMe: storedToken.rememberMe,
+    deviceType: storedToken.deviceType ?? null,
+    deviceName: storedToken.deviceName ?? null,
+  })
 
-  const accessToken = createToken(
-    jwtPayload,
-    configs.jwt.accessToken.secret!,
-    configs.jwt.accessToken.expiresIn!
+  await RefreshToken.updateOne(
+    { _id: storedToken._id },
+    {
+      $set: {
+        revokedAt: new Date(),
+        replacedByTokenHash: rotated.tokenHash,
+      },
+    }
   )
 
   return {
-    accessToken,
+    accessToken: rotated.accessToken,
+    refreshToken: rotated.refreshToken,
+    rememberMe: rotated.rememberMe,
+    refreshTokenMaxAgeMs: rotated.refreshTokenMaxAgeMs,
   }
 }
 
-
 // Logout :
-const logout = async (userId?: string, fcmToken?: string) => {
+const logout = async (userId?: string, fcmToken?: string, token?: string) => {
   if (fcmToken) {
     await notificationServices.removeFcmToken(userId || '', fcmToken)
   }
+
+  if (token) {
+    await RefreshToken.updateOne(
+      { tokenHash: hashRefreshToken(token), revokedAt: null },
+      { $set: { revokedAt: new Date() } }
+    )
+  } else if (userId) {
+    await RefreshToken.updateMany(
+      { user: userId, revokedAt: null },
+      { $set: { revokedAt: new Date() } }
+    )
+  }
+
   return { success: true }
 }
 

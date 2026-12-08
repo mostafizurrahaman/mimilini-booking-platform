@@ -16,6 +16,7 @@ import { logger } from '@app/libs/logger'
 import { stripe } from '@app/libs/stripe'
 import { emitBookingStatusUpdate } from '../modules/Chat/chat.socket'
 import { bookingServices } from '../modules/Booking/booking.services'
+import { sendBookingReminderEmail } from '../modules/Booking/booking.emails'
 import { walletServices } from '../modules/Wallet/wallet.services'
 import { notificationServices } from '../modules/Notification/notification.services'
 import { round2 } from '../modules/Booking/booking.utils'
@@ -991,6 +992,41 @@ export const processPendingArtistPayouts = async () => {
 }
 
 /**
+ * Upcoming Booking Reminder Job:
+ * Sends reminder emails for confirmed/rescheduled bookings starting within the next 24 hours.
+ */
+export const processUpcomingBookingReminders = async () => {
+  try {
+    const now = moment()
+    const windowEnd = moment().add(25, 'hours')
+
+    const candidates = await Booking.find({
+      status: { $in: [BOOKING_STATUS.CONFIRMED, BOOKING_STATUS.RESCHEDULED] },
+      isReminderSent: { $ne: true },
+      bookingDate: {
+        $gte: moment().startOf('day').toDate(),
+        $lte: windowEnd.endOf('day').toDate(),
+      },
+    })
+
+    if (candidates.length === 0) return
+
+    for (const booking of candidates) {
+      const dateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
+      const appointmentStart = moment(`${dateStr} ${booking.startTime}`, 'YYYY-MM-DD HH:mm')
+      if (!appointmentStart.isValid()) continue
+
+      const hoursUntilStart = appointmentStart.diff(now, 'hours', true)
+      if (hoursUntilStart > 0 && hoursUntilStart <= 24) {
+        await sendBookingReminderEmail(booking)
+      }
+    }
+  } catch (err: any) {
+    logger.error('[Cron: Upcoming Booking Reminders] Encountered an error:', err)
+  }
+}
+
+/**
  * Schedule a job to run every day at 09:00 AM server time
  */
 const scheduleDailyAt9AM = (task: () => Promise<void>) => {
@@ -1054,10 +1090,15 @@ export const startBookingCronJobs = () => {
   // Run pending artist payout retry every day at 09:00 AM
   scheduleDailyAt9AM(processPendingArtistPayouts)
 
+  // Run upcoming booking reminder email check immediately and then every 15 minutes
+  processUpcomingBookingReminders()
+  const reminderInterval = setInterval(processUpcomingBookingReminders, 15 * 60 * 1000)
+
   // Unref intervals so they don't block clean process shutdown if needed
   if (balanceInterval.unref) balanceInterval.unref()
   if (rectificationInterval.unref) rectificationInterval.unref()
   if (initialPaymentTimeoutInterval.unref) initialPaymentTimeoutInterval.unref()
   if (requestedExpiryInterval.unref) requestedExpiryInterval.unref()
   if (rescheduleExpiryInterval.unref) rescheduleExpiryInterval.unref()
+  if (reminderInterval.unref) reminderInterval.unref()
 }

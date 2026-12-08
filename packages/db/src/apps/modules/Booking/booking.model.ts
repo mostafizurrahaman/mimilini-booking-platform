@@ -377,6 +377,10 @@ const bookingSchema = new Schema<IBookingDoc>(
       type: String,
       trim: true,
     },
+    isReminderSent: {
+      type: Boolean,
+      default: false,
+    },
   },
   {
     timestamps: true,

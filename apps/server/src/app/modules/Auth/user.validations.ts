@@ -25,6 +25,7 @@ const loginSchema = z.object({
       fcmToken: optionalString('fcmToken'),
       deviceType: optionalString('deviceType'),
       deviceName: optionalString('deviceName'),
+      rememberMe: z.boolean().optional().default(false),
     }),
 })
 
@@ -32,6 +33,7 @@ const logoutSchema = z.object({
   body: z
     .object({
       fcmToken: optionalString('fcmToken'),
+      refreshToken: optionalString('refreshToken'),
     })
     .optional(),
 })
