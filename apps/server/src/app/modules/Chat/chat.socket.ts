@@ -266,7 +266,7 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
     // Notify connected client of successful connection
     socket.emit('chat:connected', {
       success: true,
-      message: 'Connected to Mimilini real-time chat server',
+      message: 'Connected to Stunner Alert real-time chat server',
       user: {
         _id: user._id,
         name: user.name,

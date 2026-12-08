@@ -504,7 +504,7 @@ const adminBroadcastNotification = async (
   const notificationsToInsert = users.map((u) => ({
     recipient: u._id,
     sender: new Types.ObjectId(String(adminUserId)),
-    senderName: adminUser?.name || 'Mimilini Admin',
+    senderName: adminUser?.name || 'Stunner Alert Admin',
     senderPicture: payload.senderPicture || adminUser?.profileImage || null,
     title: payload.title.trim(),
     message: payload.message.trim(),
@@ -529,7 +529,7 @@ const adminBroadcastNotification = async (
         title: payload.title,
         message: payload.message,
         type: NOTIFICATION_TYPE.ADMIN_BROADCAST,
-        senderName: adminUser?.name || 'Mimilini Admin',
+        senderName: adminUser?.name || 'Stunner Alert Admin',
         senderPicture: payload.senderPicture || adminUser?.profileImage || null,
         timeAgo: 'Just now',
       }

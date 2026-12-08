@@ -61,6 +61,7 @@ export interface ISendPushPayload {
   body: string
   imageUrl?: string | null | undefined
   data?: Record<string, string> | undefined
+  channelId?: string | undefined
 }
 
 /**
@@ -73,6 +74,7 @@ export const sendFcmPushNotification = async ({
   body,
   imageUrl,
   data = {},
+  channelId = 'high_importance_channel',
 }: ISendPushPayload): Promise<string[]> => {
   if (!isFirebaseInitialized || !tokens || tokens.length === 0) {
     return []
@@ -107,12 +109,16 @@ export const sendFcmPushNotification = async ({
       android: {
         priority: 'high',
         notification: {
+          channelId,
           sound: 'default',
           clickAction: 'FLUTTER_NOTIFICATION_CLICK',
           ...(imageUrl ? { imageUrl } : {}),
         },
       },
       apns: {
+        headers: {
+          'apns-priority': '10',
+        },
         payload: {
           aps: {
             sound: 'default',

@@ -389,7 +389,7 @@ export const resolveCancellationNoticeTexts = (
 
   if (hoursUntilAppointment >= 24) {
     const refundCredit = round2(Math.max(0, totalPaid - totalStripeFee))
-    customerNotice = `You are cancelling more than 24 hours before your appointment. In accordance with our cancellation policy, you will receive $${refundCredit} AUD as Platform Credit (your total paid $${totalPaid} AUD minus $${totalStripeFee} AUD payment processing fee), valid for 36 months.`
+    customerNotice = `You are cancelling more than 24 hours before your appointment. In accordance with our cancellation policy, you will receive $${refundCredit} AUD as Platform Credit (your total paid $${totalPaid} AUD minus $${totalStripeFee} AUD payment processing fee), valid for 12 months.`
   } else {
     // Late cancellation (< 24h)
     if (isBalancePaid) {
