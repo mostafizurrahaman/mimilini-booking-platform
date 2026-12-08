@@ -622,13 +622,13 @@ const formatConversationForUser = async (
       otherParticipant = chat.assignedAdmin
         ? userMap.get(String(chat.assignedAdmin)) || {
             _id: null,
-            name: 'Mimilini Support Team',
+            name: 'Stunner Alert Support Team',
             role: AuthRoles.ADMIN,
             isOnline: true,
           }
         : {
             _id: null,
-            name: 'Mimilini Support Team',
+            name: 'Stunner Alert Support Team',
             role: AuthRoles.ADMIN,
             isOnline: true,
           }

@@ -14,7 +14,7 @@ import { logger } from './logger'
 
 export const seedSuperAdmin = async () => {
   const payload = {
-    name: 'Mimilini Super Admin',
+    name: 'Stunner Alert Super Admin',
     email: configs.superAdmin.email,
     phone: configs.superAdmin.phone,
     passwordHash: await hashPassword(configs.superAdmin.password, configs.passwordSoltRound),

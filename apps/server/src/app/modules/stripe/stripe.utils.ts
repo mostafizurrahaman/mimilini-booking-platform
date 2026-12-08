@@ -1,4 +1,4 @@
-// Stripe Webhook & Event Utilities for Mimilini Booking Platform
+// Stripe Webhook & Event Utilities for Stunner Alert Booking Platform
 import { logger } from '@app/libs/logger'
 
 export const stripeUtils = {

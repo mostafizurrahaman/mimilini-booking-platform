@@ -1322,7 +1322,7 @@ const customerCancelBooking = async (
     const totalFee = round2(initialFee + balanceFee)
     const refundCreditAmount = round2(Math.max(0, totalPaid - totalFee))
 
-    // Issue Platform Credit to wallet (Valid for 36 months) after reducing Stripe processing fee
+    // Issue Platform Credit to wallet (Valid for 12 months) after reducing Stripe processing fee
     if (refundCreditAmount > 0) {
       const alreadyCredited = await WalletLedger.findOne({
         booking: booking._id,
@@ -1423,9 +1423,9 @@ const customerCancelBooking = async (
 
     let message = 'Booking cancelled successfully. No payment was charged.'
     if (isBalancePaid && totalPaid > 0) {
-      message = `Booking cancelled successfully (more than 24 hours in advance). Your 100% payment ($${totalPaid}) minus Platform processing fee ($${totalFee}) has been credited to your wallet as $${refundCreditAmount} Platform Credit (valid 36 months).`
+      message = `Booking cancelled successfully (more than 24 hours in advance). Your 100% payment ($${totalPaid}) minus Platform processing fee ($${totalFee}) has been credited to your wallet as $${refundCreditAmount} Platform Credit (valid 12 months).`
     } else if (isInitialPaid && depositPaid > 0) {
-      message = `Booking cancelled successfully (more than 24 hours in advance). Your 20% deposit ($${depositPaid}) minus Platform processing fee ($${initialFee}) has been credited to your wallet as $${refundCreditAmount} Platform Credit (valid 36 months).`
+      message = `Booking cancelled successfully (more than 24 hours in advance). Your 20% deposit ($${depositPaid}) minus Platform processing fee ($${initialFee}) has been credited to your wallet as $${refundCreditAmount} Platform Credit (valid 12 months).`
     } else if (booking.platformCreditApplied > 0) {
       message = `Booking cancelled successfully (more than 24 hours in advance). Your applied Platform Credit ($${booking.platformCreditApplied}) has been restored to your wallet.`
     }
@@ -1808,7 +1808,7 @@ const artistCancelBooking = async (
         source: WALLET_SOURCE.CANCELLATION_CREDIT,
         bookingId: booking._id,
         bookingGroupId: booking.bookingGroupId,
-        description: `Professional cancelled booking #${booking.bookingNumber} - Platform credit issued ($${totalPaid} minus $${totalTransactionFee} Platform processing fee, valid 36 months)`,
+        description: `Professional cancelled booking #${booking.bookingNumber} - Platform credit issued ($${totalPaid} minus $${totalTransactionFee} Platform processing fee, valid 12 months)`,
       })
     }
   }
@@ -3381,7 +3381,7 @@ const issueArtistRctiStripeInvoice = async (booking: any) => {
           payoutMethod: 'Stripe Connect',
           transferGroup: booking.bookingGroupId || `GRP-${booking.bookingNumber}`,
           recipient: {
-            name: 'Mimilini Pty Ltd t/a Stunner Alert',
+            name: 'Stunner Alert Pty Ltd',
             abn: '88 701 443 129',
             email: 'support@stunneralert.com.au',
           },

@@ -67,7 +67,7 @@ const creditUserWallet = async (params: ICreditWalletParams) => {
     bookingId,
     bookingGroupId,
     description,
-    expiresInMonths = 36, // Australian standard 3-year validity for store/platform credit
+    expiresInMonths = 12, // 12-month validity for store/platform credit
   } = params
 
   if (amount <= 0) {

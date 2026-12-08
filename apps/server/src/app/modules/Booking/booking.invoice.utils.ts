@@ -330,10 +330,10 @@ export interface IArtistRctiInvoice {
   currency: 'AUD'
 
   recipientPayer: {
-    name: 'Mimilini Pty Ltd'
+    name: 'Stunner Alert Pty Ltd'
     abn: '88 701 443 129'
     country: 'Australia'
-    email: 'billing@mimilini.com.au'
+    email: 'billing@stunneralert.com.au'
   }
 
   supplierPayee: {
@@ -384,10 +384,10 @@ export const generateArtistRctiInvoice = (booking: any): IArtistRctiInvoice => {
     currency: 'AUD',
 
     recipientPayer: {
-      name: 'Mimilini Pty Ltd',
+      name: 'Stunner Alert Pty Ltd',
       abn: '88 701 443 129',
       country: 'Australia',
-      email: 'billing@mimilini.com.au',
+      email: 'billing@stunneralert.com.au',
     },
 
     supplierPayee: {
@@ -413,7 +413,7 @@ export const generateArtistRctiInvoice = (booking: any): IArtistRctiInvoice => {
     },
 
     statement:
-      'Issued by Mimilini Pty Ltd under Australian Recipient Created Tax Invoice (RCTI) agreement. The recipient and supplier acknowledge that both are registered for GST where stated and agree that the recipient issues tax invoices in respect of the supplies.',
+      'Issued by Stunner Alert Pty Ltd under Australian Recipient Created Tax Invoice (RCTI) agreement. The recipient and supplier acknowledge that both are registered for GST where stated and agree that the recipient issues tax invoices in respect of the supplies.',
 
     stripeInvoice: {
       id: booking.artistStripeInvoiceId || null,

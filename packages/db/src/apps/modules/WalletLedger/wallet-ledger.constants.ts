@@ -10,7 +10,7 @@ export const WALLET_TRANSACTION_TYPE_VALUES = Object.values(
 )
 
 export const WALLET_SOURCE = {
-  CANCELLATION_CREDIT: 'CANCELLATION_CREDIT', // Issued when booking cancelled >24h (3-year expiry)
+  CANCELLATION_CREDIT: 'CANCELLATION_CREDIT', // Issued when booking cancelled >24h (12-month expiry)
   BOOKING_PAYMENT: 'BOOKING_PAYMENT', // Spent as platform credit on a booking
   BOOKING_ROLLBACK: 'BOOKING_ROLLBACK', // Reverted if booking failed during creation
   INITIAL_DEPOSIT_EARNING: 'INITIAL_DEPOSIT_EARNING',
@@ -18,7 +18,7 @@ export const WALLET_SOURCE = {
   STRIPE_PAYOUT: 'STRIPE_PAYOUT',
   ADMIN_ADJUSTMENT: 'ADMIN_ADJUSTMENT',
   ARTIST_COMPENSATION: 'ARTIST_COMPENSATION', // $15 credit if artist cancelled
-  EXPIRED_CREDIT: 'EXPIRED_CREDIT', // After 36 months
+  EXPIRED_CREDIT: 'EXPIRED_CREDIT', // After 12 months
 } as const
 
 export type TWalletSource = (typeof WALLET_SOURCE)[keyof typeof WALLET_SOURCE]

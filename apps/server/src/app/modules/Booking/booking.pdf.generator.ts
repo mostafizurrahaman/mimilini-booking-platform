@@ -339,7 +339,7 @@ export const generateAndUploadArtistRctiPdf = async (
       .fontSize(7.5)
       .font('Helvetica')
       .fillColor('#64748B')
-      .text('Mimilini Pty Ltd t/a Stunner Alert (Recipient / Payer)', 40, 64)
+      .text('Stunner Alert Pty Ltd (Recipient / Payer)', 40, 64)
     doc.text(`ABN: ${data.recipient.abn} | ${data.recipient.email || 'support@stunneralert.com.au'}`, 40, 75)
 
     doc
@@ -479,7 +479,7 @@ export const generateAndUploadArtistRctiPdf = async (
     y += 76
     doc.fontSize(6.5).font('Helvetica').fillColor('#64748B')
     doc.text(
-      'ATO COMPLIANCE & RCTI AGREEMENT DECLARATION:\n• Issued by Mimilini Pty Ltd t/a Stunner Alert under Australian Recipient Created Tax Invoice (RCTI) guidelines.\n• The supplier and the recipient acknowledge that both are registered for GST where indicated.\n• The supplier agrees that the recipient (Stunner Alert) will issue tax invoices in respect of the supplies, and the supplier will not issue tax invoices in respect of these supplies.',
+      'ATO COMPLIANCE & RCTI AGREEMENT DECLARATION:\n• Issued by Stunner Alert Pty Ltd under Australian Recipient Created Tax Invoice (RCTI) guidelines.\n• The supplier and the recipient acknowledge that both are registered for GST where indicated.\n• The supplier agrees that the recipient (Stunner Alert) will issue tax invoices in respect of the supplies, and the supplier will not issue tax invoices in respect of these supplies.',
       40,
       y,
       { width: 515, lineGap: 1.5 }

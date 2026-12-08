@@ -16,7 +16,7 @@ export interface IWalletLedger {
   balanceBefore: number
   balanceAfter: number
 
-  expiresAt?: Date | null | undefined // Set to 36 months for CANCELLATION_CREDIT under Australian law
+  expiresAt?: Date | null | undefined // Set to 12 months for CANCELLATION_CREDIT
   isExpired?: boolean | undefined
   description?: string | null | undefined
   createdAt?: Date | undefined
