@@ -5,6 +5,7 @@ import { AuthController } from './user.controllers'
 import { auth } from '@app/middlewares/auth'
 import { multerFactory } from '@repo/media-hub'
 import { AuthRoles } from 'packages/db/src'
+import { renderDeleteAccountPage } from '../PaymentWeb/payment-web.controllers'
 
 const router: Router = express()
 
@@ -130,5 +131,16 @@ router.post(
   validateRequest(AuthValidations.logoutSchema),
   AuthController.logout
 )
+
+// 15. Delete my account (soft delete):
+router.delete(
+  '/delete-account',
+  auth(AuthRoles.CUSTOMER, AuthRoles.ARTIST),
+  validateRequest(AuthValidations.deleteAccountSchema),
+  AuthController.deleteAccount
+)
+
+// 16. Delete account info page (static HTML, no logic):
+router.get('/delete-account', renderDeleteAccountPage)
 
 export const authRoutes = router

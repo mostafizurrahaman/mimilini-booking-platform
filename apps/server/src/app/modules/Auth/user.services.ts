@@ -7,6 +7,8 @@ import {
   AuthPermission,
   AuthRoles,
   AuthStatus,
+  Booking,
+  BOOKING_STATUS,
   Otp,
   otpTypes,
   RefreshToken,
@@ -17,6 +19,7 @@ import {
 } from '@repo/db'
 import type {
   IChangedPasswordType,
+  IDeleteAccountType,
   IForgotPasswordType,
   ILoginType,
   IResendSignupType,
@@ -324,6 +327,21 @@ const issueAuthTokens = async (
   } = {}
 ) => {
   const rememberMe = Boolean(options.rememberMe)
+
+  // A soft-deleted user who logs in again gets their account restored.
+  if (user.status === AuthStatus.DELETED) {
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: { status: AuthStatus.ACTIVE },
+        $unset: { deletedAt: '', deletionReason: '' },
+      }
+    )
+    user.status = AuthStatus.ACTIVE
+    user.deletedAt = undefined
+    user.deletionReason = undefined
+  }
+
   const basePayload = buildJwtPayload(user)
 
   const accessToken = createToken(
@@ -385,9 +403,7 @@ const login = async (payload: ILoginType) => {
     throw new AppError(httpStatus.FORBIDDEN, 'You account is blocked. Please contact support!')
   }
 
-  if (user.status === AuthStatus.DELETED) {
-    throw new AppError(httpStatus.GONE, 'Your account is deleted!')
-  }
+  // Soft-deleted accounts are restored after successful credential check (see issueAuthTokens)
 
   // 4. check is otp verified ?
   if (!user.isOtpVerified) {
@@ -456,9 +472,7 @@ const artistLogin = async (payload: ILoginType) => {
     throw new AppError(httpStatus.FORBIDDEN, 'You account is blocked. Please contact support!')
   }
 
-  if (user.status === AuthStatus.DELETED) {
-    throw new AppError(httpStatus.GONE, 'Your account is deleted!')
-  }
+  // Soft-deleted accounts are restored after successful credential check (see issueAuthTokens)
 
   // 3. check is otp verified ?
   if (!user.isOtpVerified) {
@@ -1344,7 +1358,69 @@ const logout = async (userId?: string, fcmToken?: string, token?: string) => {
   return { success: true }
 }
 
+// 15. Delete account (soft delete, self only):
+const ACTIVE_BOOKING_STATUSES = [
+  BOOKING_STATUS.REQUESTED,
+  BOOKING_STATUS.ACCEPTED,
+  BOOKING_STATUS.CONFIRMED,
+  BOOKING_STATUS.IN_PROGRESS,
+  BOOKING_STATUS.RESCHEDULED,
+  BOOKING_STATUS.NO_SHOW_PENDING,
+]
+
+const deleteAccount = async (userInfo: IUser, payload: IDeleteAccountType) => {
+  const { password, reason } = payload
+
+  const user = await User.findById(userInfo._id).select('+passwordHash')
+  if (!user) {
+    throw new AppError(httpStatus.NOT_FOUND, "User doesn't exists!")
+  }
+
+  if (user.role !== AuthRoles.CUSTOMER && user.role !== AuthRoles.ARTIST) {
+    throw new AppError(httpStatus.FORBIDDEN, 'This account type cannot be deleted from here.')
+  }
+
+  if (user.status === AuthStatus.DELETED) {
+    throw new AppError(httpStatus.GONE, 'Your account is already deleted!')
+  }
+
+  const isPasswordMatched = await comparePassword(password, user.passwordHash)
+  if (!isPasswordMatched) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'Password not matched!')
+  }
+
+  // Block deletion while the user is part of a live booking.
+  const hasActiveBooking = await Booking.exists({
+    $or: [{ customer: user._id }, { artist: user._id }],
+    status: { $in: ACTIVE_BOOKING_STATUSES },
+  })
+  if (hasActiveBooking) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'You have active bookings. Please complete or cancel them before deleting your account.'
+    )
+  }
+
+  await User.updateOne(
+    { _id: user._id },
+    {
+      $set: {
+        status: AuthStatus.DELETED,
+        deletedAt: new Date(),
+        deletionReason: reason || 'Deleted by user',
+      },
+    }
+  )
+
+  // Kill all sessions and stop push notifications.
+  await RefreshToken.updateMany({ user: user._id, revokedAt: null }, { revokedAt: new Date() })
+  await notificationServices.removeFcmToken(user._id as any)
+
+  return { success: true }
+}
+
 export const AuthServices = {
+  deleteAccount,
   logout,
   signUp,
   resendSignupOTP,
