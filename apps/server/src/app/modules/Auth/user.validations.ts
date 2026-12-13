@@ -91,6 +91,13 @@ const changedPasswordSchema = z.object({
   }),
 })
 
+const deleteAccountSchema = z.object({
+  body: z.object({
+    password: requiredString('Password'),
+    reason: optionalString('reason'),
+  }),
+})
+
 const updateProfileSchema = z.object({
   body: z.object({
     name: optionalString('name'),
@@ -138,6 +145,7 @@ export const AuthValidations = {
   verifyResetPasswordOtpSchema,
   resendOTPSchema,
   changedPasswordSchema,
+  deleteAccountSchema,
   resetPasswordSchema,
   updateProfileSchema,
   refreshTokenSchema,
@@ -149,6 +157,7 @@ export type ISignUpSchemaType = z.infer<typeof signUserSchema.shape.body>
 export type ILoginType = z.infer<typeof loginSchema.shape.body>
 export type IResendSignupType = z.infer<typeof resendSignupOtpSchema.shape.body>
 export type IVerifySignupOtpType = z.infer<typeof verifySignupOtpSchema.shape.body>
+export type IDeleteAccountType = z.infer<typeof deleteAccountSchema.shape.body>
 export type IForgotPasswordType = z.infer<typeof forgotPasswordSchema.shape.body>
 export type IVerifyResetPasswordOtpType = z.infer<typeof verifyResetPasswordOtpSchema.shape.body>
 export type IResetPasswordOtpType = z.infer<typeof resetPasswordSchema.shape.body>

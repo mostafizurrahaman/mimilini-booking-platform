@@ -369,3 +369,46 @@ export const renderPaymentCancel = (req: Request, res: Response) => {
   )
   res.status(200).send(getBaseHtml('Payment Cancelled', content))
 }
+
+// Render Delete Account info page (static, no logic)
+export const renderDeleteAccountPage = (_req: Request, res: Response) => {
+  const content = `
+    <div class="icon-wrapper icon-cancel">
+      <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="3 6 5 6 21 6"></polyline>
+        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+        <path d="M10 11v6"></path>
+        <path d="M14 11v6"></path>
+        <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+      </svg>
+    </div>
+    <h1 class="title">Delete Your Account</h1>
+    <p class="subtitle">You can delete your ${siteName} account directly from the app.</p>
+
+    <div class="details-box">
+      <div class="detail-row">
+        <span class="detail-label">Step 1</span>
+        <span class="detail-value">Open the app and log in</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Step 2</span>
+        <span class="detail-value">Go to Settings → Delete Account</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Step 3</span>
+        <span class="detail-value">Confirm with your password</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Note</span>
+        <span class="detail-value" style="color: #64748B; font-weight: 500;">Accounts with active bookings cannot be deleted. Logging in again restores a deleted account.</span>
+      </div>
+    </div>
+  `
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self' 'unsafe-inline' https: data:; img-src https: data:; font-src https: data:;"
+  )
+  res.status(200).send(getBaseHtml('Delete Account', content))
+}

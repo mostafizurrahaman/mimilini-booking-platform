@@ -268,7 +268,28 @@ const logout = catchAsync(async (req, res) => {
   })
 })
 
+// 15. Delete account (soft delete):
+const deleteAccount = catchAsync(async (req, res) => {
+  const user = await getUserFromRequest(req)
+  await AuthServices.deleteAccount(user, req.body)
+
+  res.clearCookie('refreshToken', {
+    httpOnly: true,
+    secure: configs.nodeEnv === 'production',
+    sameSite: 'lax',
+    path: '/',
+  })
+
+  sendResponse(res, {
+    success: true,
+    statusCode: httpStatus.OK,
+    message: 'Your account has been deleted. Log in again anytime to restore it.',
+    data: null,
+  })
+})
+
 export const AuthController = {
+  deleteAccount,
   logout,
   signUp,
   resendSignupOTP,
