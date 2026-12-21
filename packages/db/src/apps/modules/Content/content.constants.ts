@@ -10,7 +10,8 @@ export const ContentType = {
   CANCELLATION_POLICY: 'cancellation_policy',
   REFUND_POLICY: 'refund_policy',
   INCIDENT_REPORT: 'incident_report',
-  SAFETY_POLICY: 'safety_policy', 
+  SAFETY_POLICY: 'safety_policy',
+  SUPPORT: 'support',
   ABOUT_US: 'about_us',
 } as const
 
