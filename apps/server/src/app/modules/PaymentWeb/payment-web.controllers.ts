@@ -1,3 +1,4 @@
+import { BUSINESS_TIMEZONE } from '@app/libs/timezone'
 import type { Request, Response } from 'express'
 import configs from '@app/configs'
 
@@ -265,6 +266,7 @@ export const renderPaymentSuccess = (req: Request, res: Response) => {
           month: 'short',
           day: 'numeric',
           year: 'numeric',
+          timeZone: BUSINESS_TIMEZONE,
         })}</span>
       </div>
     </div>

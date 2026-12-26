@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import {
   requiredString,
   optionalString,

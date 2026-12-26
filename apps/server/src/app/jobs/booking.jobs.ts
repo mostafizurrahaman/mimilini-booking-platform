@@ -20,6 +20,8 @@ import { sendBookingReminderEmail } from '../modules/Booking/booking.emails'
 import { walletServices } from '../modules/Wallet/wallet.services'
 import { notificationServices } from '../modules/Notification/notification.services'
 import { round2 } from '../modules/Booking/booking.utils'
+import { processExpiredQuotes, processQuoteAdvanceReleases, releaseQuoteAdvance } from './quote.jobs'
+import { retryFailedQuoteBalances } from '../modules/Quote/quote.cancellation'
 import moment from 'moment-timezone'
 
 /**
@@ -207,7 +209,7 @@ export const process24HourBalancePayments = async () => {
             status: booking.status,
             milestone: BOOKING_TIMELINE_MILESTONE.PAYMENT_COMPLETED,
             title: 'Balance Payment Auto-Charged',
-            description: `Remaining 80% balance ($${booking.balancePayment.amount} AUD) auto-charged successfully 24h prior to appointment`,
+            description: `Remaining 80% balance ($${booking.balancePayment.amount} AUD) auto-charged successfully ${booking.source === 'quote' ? '7 days' : '24h'} prior to appointment`,
             performedByRole: 'system',
             metadata: { stripePaymentIntentId: paymentIntent.id },
           })
@@ -238,6 +240,8 @@ export const process24HourBalancePayments = async () => {
           }
 
           emitBookingStatusUpdate(booking)
+
+          if (booking.source === 'quote') await releaseQuoteAdvance(booking._id.toString())
 
           logger.info(
             `[Cron: 24h Balance Auto-Charge] Succeeded for booking ${booking.bookingNumber}`
@@ -316,7 +320,11 @@ export const processExpiredRectificationCancellations = async () => {
   try {
     const now = new Date()
 
+    // Quote bookings get one more charge attempt and keep the deposit (handled separately)
+    await retryFailedQuoteBalances()
+
     const expiredBookings = await Booking.find({
+      source: { $ne: 'quote' },
       status: { $in: [BOOKING_STATUS.CONFIRMED, BOOKING_STATUS.RESCHEDULED] },
       'balancePayment.status': PAYMENT_STAGE_STATUS.FAILED,
       'balancePayment.rectificationDeadline': { $lte: now },
@@ -578,6 +586,8 @@ export const processExpiredRequestedBookings = async () => {
     // Find requested bookings created >= 24h ago OR with appointment date in the past / today
     const candidateBookings = await Booking.find({
       status: BOOKING_STATUS.REQUESTED,
+      // Quote requests have their own, longer clock (see quote.jobs.ts processExpiredQuotes)
+      source: { $ne: 'quote' },
       $or: [
         { createdAt: { $lte: twentyFourHoursAgo } },
         { bookingDate: { $lte: nowSydney.clone().endOf('day').toDate() } },
@@ -592,7 +602,7 @@ export const processExpiredRequestedBookings = async () => {
 
       let isPastAppointment = false
       if (booking.bookingDate && booking.startTime) {
-        const appointmentDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+        const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
         const appointmentDateTime = moment.tz(
           `${appointmentDateStr} ${booking.startTime}`,
           'YYYY-MM-DD HH:mm',
@@ -752,7 +762,7 @@ export const processExpiredRescheduleRequests = async () => {
       // Check original appointment time
       let isWithin2hOfAppt = false
       if (booking.bookingDate && booking.startTime) {
-        const apptDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+        const apptDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
         const apptDateTime = moment.tz(
           `${apptDateStr} ${booking.startTime}`,
           'YYYY-MM-DD HH:mm',
@@ -769,7 +779,7 @@ export const processExpiredRescheduleRequests = async () => {
       // Check requested new appointment time
       let isWithin2hOfNewTime = false
       if (booking.rescheduleRequest.newDate && booking.rescheduleRequest.newStartTime) {
-        const newDateStr = moment.utc(booking.rescheduleRequest.newDate).format('YYYY-MM-DD')
+        const newDateStr = moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD')
         const newDateTime = moment.tz(
           `${newDateStr} ${booking.rescheduleRequest.newStartTime}`,
           'YYYY-MM-DD HH:mm',
@@ -818,13 +828,13 @@ export const processExpiredRescheduleRequests = async () => {
         status: booking.status,
         milestone: BOOKING_TIMELINE_MILESTONE.RESCHEDULED,
         title: 'Reschedule Request Expired',
-        description: `Reschedule request expired (${expireReason}). Original appointment on ${moment.utc(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime} remains in place.`,
+        description: `Reschedule request expired (${expireReason}). Original appointment on ${moment(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime} remains in place.`,
         performedByRole: 'system',
         note: expireReason,
       })
 
       // Notify both parties
-      const apptFormatted = `${moment.utc(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime}`
+      const apptFormatted = `${moment(booking.bookingDate).format('DD MMM YYYY')} at ${booking.startTime}`
       try {
         await Promise.all([
           notificationServices.sendNotification({
@@ -1094,7 +1104,15 @@ export const startBookingCronJobs = () => {
   processUpcomingBookingReminders()
   const reminderInterval = setInterval(processUpcomingBookingReminders, 15 * 60 * 1000)
 
+  // Quote bookings: expire unanswered quotes (frees the slot) and release the 30% advance
+  processExpiredQuotes()
+  const quoteExpiryInterval = setInterval(processExpiredQuotes, 2 * 60 * 1000)
+  processQuoteAdvanceReleases()
+  const advanceReleaseInterval = setInterval(processQuoteAdvanceReleases, 60 * 60 * 1000)
+
   // Unref intervals so they don't block clean process shutdown if needed
+  if (quoteExpiryInterval.unref) quoteExpiryInterval.unref()
+  if (advanceReleaseInterval.unref) advanceReleaseInterval.unref()
   if (balanceInterval.unref) balanceInterval.unref()
   if (rectificationInterval.unref) rectificationInterval.unref()
   if (initialPaymentTimeoutInterval.unref) initialPaymentTimeoutInterval.unref()

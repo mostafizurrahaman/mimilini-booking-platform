@@ -33,3 +33,22 @@ export const PAYMENT_STAGE_STATUS = {
 export type TPaymentStageStatus =
   (typeof PAYMENT_STAGE_STATUS)[keyof typeof PAYMENT_STAGE_STATUS]
 export const PAYMENT_STAGE_STATUS_VALUES = Object.values(PAYMENT_STAGE_STATUS)
+
+// ==================== QUOTE BOOKINGS ====================
+// A quote is a normal Booking with source = 'quote' (see docs/Quote-Booking-ELI5.md).
+export const BOOKING_SOURCE = {
+  QUOTE: 'quote',
+} as const
+
+export type TBookingSource = (typeof BOOKING_SOURCE)[keyof typeof BOOKING_SOURCE]
+
+export const QUOTE_STATUS = {
+  REQUESTED: 'requested', // customer asked, artist has not priced yet
+  QUOTED: 'quoted', // artist sent a price, customer has not accepted yet
+  ACCEPTED: 'accepted', // customer accepted + paid 50%
+  EXPIRED: 'expired', // nobody acted in time
+  CLOSED: 'closed', // declined by artist or withdrawn by customer
+} as const
+
+export type TQuoteStatus = (typeof QUOTE_STATUS)[keyof typeof QUOTE_STATUS]
+export const QUOTE_STATUS_VALUES = Object.values(QUOTE_STATUS)

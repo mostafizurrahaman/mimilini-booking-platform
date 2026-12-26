@@ -5,6 +5,9 @@ import {
   BOOKING_STATUS_VALUES,
   PAYMENT_STAGE_STATUS,
   PAYMENT_STAGE_STATUS_VALUES,
+  QUOTE_STATUS,
+  QUOTE_STATUS_VALUES,
+  BOOKING_SOURCE,
   VISIT_TYPE,
   VISIT_TYPE_VALUES,
 } from './booking.constants'
@@ -24,6 +27,55 @@ const paymentStageSchema = new Schema(
     failedAt: { type: Date },
     dueDate: { type: Date },
     rectificationDeadline: { type: Date },
+  },
+  { _id: false, versionKey: false }
+)
+
+const advancePaymentSchema = new Schema(
+  {
+    percentage: { type: Number, required: true },
+    amount: { type: Number, required: true, min: 0 },
+    status: {
+      type: String,
+      enum: PAYMENT_STAGE_STATUS_VALUES,
+      default: PAYMENT_STAGE_STATUS.PENDING,
+    },
+    stripePaymentIntentId: { type: String, trim: true },
+    stripeReceiptUrl: { type: String, trim: true, default: null },
+    paidAt: { type: Date },
+    failedAt: { type: Date },
+    dueDate: { type: Date },
+    rectificationDeadline: { type: Date },
+    releaseDate: { type: Date, default: null },
+    releasedAt: { type: Date, default: null },
+    stripeTransferId: { type: String, trim: true, default: null },
+    refundable: { type: Boolean, default: false },
+  },
+  { _id: false, versionKey: false }
+)
+
+const quoteDetailsSchema = new Schema(
+  {
+    status: { type: String, enum: QUOTE_STATUS_VALUES, default: QUOTE_STATUS.REQUESTED },
+    eventType: { type: String, trim: true },
+    requirements: { type: String, required: true, trim: true },
+    budgetMin: { type: Number, min: 0 },
+    budgetMax: { type: Number, min: 0 },
+    quotedAmount: { type: Number, min: 0 },
+    quotedNote: { type: String, trim: true },
+    quotedAt: { type: Date },
+    validUntil: { type: Date },
+    respondBy: { type: Date },
+    closedReason: { type: String, trim: true },
+  },
+  { _id: false, versionKey: false }
+)
+
+const advanceConsentSchema = new Schema(
+  {
+    agreedAt: { type: Date, required: true },
+    ip: { type: String, trim: true },
+    textVersion: { type: String, required: true, trim: true },
   },
   { _id: false, versionKey: false }
 )
@@ -227,6 +279,16 @@ const bookingSchema = new Schema<IBookingDoc>(
       type: paymentStageSchema,
       required: true,
     },
+    source: {
+      type: String,
+      enum: [BOOKING_SOURCE.QUOTE],
+      default: null,
+      index: true,
+    },
+    quote: { type: quoteDetailsSchema, default: undefined },
+    advancePayment: { type: advancePaymentSchema, default: undefined },
+    advanceConsent: { type: advanceConsentSchema, default: undefined },
+    stripeAdvanceFee: { type: Number, default: 0 },
     stripeCustomerId: {
       type: String,
       trim: true,

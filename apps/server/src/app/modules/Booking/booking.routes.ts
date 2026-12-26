@@ -197,6 +197,21 @@ router.post(
   bookingControllers.verifyCustomerNoShow
 )
 
+// Quote bookings: the professional did not turn up
+router.post(
+  '/:id/report-artist-no-show',
+  auth(AuthRoles.CUSTOMER),
+  validateRequest(bookingValidations.reportCustomerNoShowSchema),
+  bookingControllers.reportArtistNoShow
+)
+
+router.post(
+  '/:id/verify-artist-no-show',
+  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
+  validateRequest(bookingValidations.verifyCustomerNoShowSchema),
+  bookingControllers.verifyArtistNoShow
+)
+
 router.get(
   '/:id/artist-invoice',
   auth(AuthRoles.ARTIST, AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),

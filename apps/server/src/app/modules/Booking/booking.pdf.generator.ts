@@ -46,6 +46,7 @@ export interface IInvoicePdfData {
   dueSchedule?: {
     currentPaid: number
     initialDeposit: number
+    balanceLabel?: string
     balanceDue: number
     totalOutstanding: number
   }
@@ -84,6 +85,8 @@ export interface IRctiPdfData {
     basis?: string
     amount: number
     isAbsorbed?: boolean
+    /** Info line that deducts nothing and is not a platform-absorbed fee */
+    isNote?: boolean
     note?: string
   }>
   totalDeductions: number
@@ -117,6 +120,12 @@ export interface IReceiptPdfData {
 }
 
 export interface ICreditNotePdfData {
+  tableTitle?: string
+  totalLabel?: string
+  title?: string
+  recipientLabel?: string
+  fileName?: string
+  notRefunded?: Array<{ label: string; amount: number }>
   creditNoteNumber: string
   originalInvoiceNumber: string
   bookingNumber: string
@@ -292,7 +301,11 @@ export const generateAndUploadCustomerInvoicePdf = async (
       doc.text('• Initial 20% Deposit (Due upon professional confirmation):', 50, y)
       doc.text(`$${fmt(data.dueSchedule.initialDeposit)}`, 465, y, { width: 82, align: 'right' })
       y += 12
-      doc.text('• Remaining 80% Balance (Due 24h before appointment):', 50, y)
+      doc.text(
+        data.dueSchedule.balanceLabel || '• Remaining 80% Balance (Due 24h before appointment):',
+        50,
+        y
+      )
       doc.text(`$${fmt(data.dueSchedule.balanceDue)}`, 465, y, { width: 82, align: 'right' })
       y += 12
     }
@@ -412,7 +425,9 @@ export const generateAndUploadArtistRctiPdf = async (
     y += 16
     doc.font('Helvetica').fontSize(7.5).fillColor('#1E293B')
     for (const d of data.deductions) {
-      if (d.isAbsorbed) {
+      if (d.isNote) {
+        doc.text(`• ${d.description}`, 48, y + 4, { width: 390 })
+      } else if (d.isAbsorbed) {
         doc.text(`• ${d.description}`, 48, y + 4, { width: 250 })
         doc.font('Helvetica-Bold').fontSize(7).fillColor('#15803D')
         doc.text('[ FULLY ABSORBED BY STUNNER ALERT ]', 290, y + 4, { width: 160, align: 'center' })
@@ -584,7 +599,7 @@ export const generateAndUploadCreditNotePdf = async (
     doc.fontSize(7.5).font('Helvetica').fillColor('#64748B').text('Stunner Alert Pty Ltd | ABN: 88 701 443 129', 40, 64)
     doc.text('support@stunneralert.com.au', 40, 75)
 
-    doc.fontSize(14).font('Helvetica-Bold').fillColor('#B91C1C').text('ADJUSTMENT / CREDIT NOTE', 250, 40, { width: 305, align: 'right' })
+    doc.fontSize(14).font('Helvetica-Bold').fillColor('#B91C1C').text(data.title || 'ADJUSTMENT / CREDIT NOTE', 250, 40, { width: 305, align: 'right' })
     doc.fontSize(7.5).font('Helvetica').fillColor('#334155')
     doc.text(`Credit Note No: ${data.creditNoteNumber}`, 315, 60, { width: 240, align: 'right' })
     doc.text(`Original Invoice: ${data.originalInvoiceNumber}`, 315, 71, { width: 240, align: 'right' })
@@ -593,7 +608,7 @@ export const generateAndUploadCreditNotePdf = async (
 
     doc.strokeColor('#E2E8F0').lineWidth(0.75).moveTo(40, 106).lineTo(555, 106).stroke()
 
-    doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#64748B').text('ISSUED TO (CLIENT):', 40, 114)
+    doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#64748B').text(data.recipientLabel || 'ISSUED TO (CLIENT):', 40, 114)
     doc.fontSize(8.5).font('Helvetica-Bold').fillColor('#0F172A').text(data.customerName, 40, 126)
     if (data.customerEmail) doc.fontSize(7.5).font('Helvetica').fillColor('#334155').text(data.customerEmail, 40, 138)
 
@@ -603,7 +618,7 @@ export const generateAndUploadCreditNotePdf = async (
     let y = 172
     doc.rect(40, y, 515, 18).fill('#B91C1C')
     doc.fontSize(7).font('Helvetica-Bold').fillColor('#FFFFFF')
-    doc.text('CHARGES CANCELLED / REVERSED', 48, y + 5)
+    doc.text(data.tableTitle || 'CHARGES CANCELLED / REVERSED', 48, y + 5)
     doc.text('ADJUSTMENT (AUD)', 445, y + 5, { width: 100, align: 'right' })
 
     y += 18
@@ -617,25 +632,38 @@ export const generateAndUploadCreditNotePdf = async (
 
     y += 6
     doc.font('Helvetica-Bold').fontSize(8).fillColor('#B91C1C')
-    doc.text('Total Adjustment Credited:', 300, y, { width: 150, align: 'right' })
+    doc.text(data.totalLabel || 'Total Adjustment Credited:', 300, y, { width: 150, align: 'right' })
     doc.text(`-$${fmt(data.totalAdjustment)} AUD`, 445, y, { width: 100, align: 'right' })
 
-    // Refund disposition
-    y += 24
-    doc.rect(40, y, 515, 68).fill('#FEF2F2').stroke('#FECACA')
-    doc.font('Helvetica-Bold').fontSize(7.5).fillColor('#991B1B').text('REFUND DISPOSITION BREAKDOWN:', 50, y + 8)
-    y += 22
-    doc.font('Helvetica').fontSize(7.5).fillColor('#334155')
-    if (data.walletRefundAmount > 0) {
-      doc.text(`• Refunded to Stunner Alert Wallet Credit: $${fmt(data.walletRefundAmount)} AUD`, 50, y)
-      y += 12
-    }
-    if (data.cardRefundAmount > 0) {
-      doc.text(`• Refunded to Original Payment Card (Stripe): $${fmt(data.cardRefundAmount)} AUD`, 50, y)
-      y += 12
-    }
-    if (data.voidedAmount > 0) {
-      doc.text(`• Uncaptured Balance Released / Voided: $${fmt(data.voidedAmount)} AUD`, 50, y)
+    const hasDisposition =
+      data.walletRefundAmount > 0 ||
+      data.cardRefundAmount > 0 ||
+      data.voidedAmount > 0 ||
+      (data.notRefunded?.length || 0) > 0
+    if (hasDisposition) {
+      // Refund disposition
+      y += 24
+      const boxHeight = 68 + (data.notRefunded?.length || 0) * 12
+      doc.rect(40, y, 515, boxHeight).fill('#FEF2F2').stroke('#FECACA')
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor('#991B1B').text('REFUND DISPOSITION BREAKDOWN:', 50, y + 8)
+      y += 22
+      doc.font('Helvetica').fontSize(7.5).fillColor('#334155')
+      if (data.walletRefundAmount > 0) {
+        doc.text(`• Refunded to Stunner Alert Wallet Credit: $${fmt(data.walletRefundAmount)} AUD`, 50, y)
+        y += 12
+      }
+      if (data.cardRefundAmount > 0) {
+        doc.text(`• Refunded to Original Payment Card (Stripe): $${fmt(data.cardRefundAmount)} AUD`, 50, y)
+        y += 12
+      }
+      if (data.voidedAmount > 0) {
+        doc.text(`• Uncaptured Balance Released / Voided: $${fmt(data.voidedAmount)} AUD`, 50, y)
+        y += 12
+      }
+      for (const line of data.notRefunded || []) {
+        doc.text(`• Not refunded - ${line.label}: $${fmt(line.amount)} AUD`, 50, y)
+        y += 12
+      }
     }
 
     // Footer note
@@ -649,7 +677,11 @@ export const generateAndUploadCreditNotePdf = async (
     )
   })
 
-  return uploadPdfBufferToS3(buffer, 'invoices', `credit-note-${data.bookingNumber}.pdf`)
+  return uploadPdfBufferToS3(
+    buffer,
+    'invoices',
+    data.fileName || `credit-note-${data.bookingNumber}.pdf`
+  )
 }
 
 /**
@@ -759,6 +791,9 @@ export const generateAndSaveBookingCustomPdf = async (bookingId: string) => {
       initialDeposit: booking.initialPayment?.amount || 0,
       balanceDue: booking.balancePayment?.amount || 0,
       totalOutstanding: balanceDue,
+      ...(booking.source === 'quote'
+        ? { balanceLabel: '• Remaining 80% Balance (Due 7 days before appointment):' }
+        : {}),
     }
 
     const customPdfUrl = await generateAndUploadCustomerInvoicePdf({
@@ -768,7 +803,7 @@ export const generateAndSaveBookingCustomPdf = async (bookingId: string) => {
       dueDate: moment(booking.balancePayment?.dueDate || new Date()).tz('Australia/Sydney').format('DD MMM YYYY'),
       statusText,
       bookingNumber: booking.bookingNumber,
-      appointmentDate: `${moment.utc(booking.bookingDate).format('DD MMM YYYY')} ${booking.startTime}`,
+      appointmentDate: `${moment(booking.bookingDate).format('DD MMM YYYY')} ${booking.startTime}`,
       serviceType: booking.visitType || 'home_visit',
       seller: {
         name: artistProfile?.businessName || (booking.artist as any)?.name || 'Independent Professional',

@@ -18,7 +18,7 @@ import {
 } from '@repo/db'
 import { AppError } from '@repo/shared'
 import httpStatus from 'http-status'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { Types } from 'mongoose'
 import { uploadMultipleFileToS3, uploadSingleFileToS3 } from 'packages/media-hub/src'
 import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'

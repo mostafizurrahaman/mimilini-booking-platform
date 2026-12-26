@@ -16,7 +16,7 @@ import {
   bannerSortableFields,
   bannerStatusValues,
 } from '@repo/db'
-import moment from 'moment'
+import moment from 'moment-timezone'
 
 const createBannerSchema = z.object({
   body: z

@@ -12,7 +12,7 @@ import {
 import httpStatus from 'http-status'
 import { AppError } from '@repo/shared'
 import { type PipelineStage, Types } from 'mongoose'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { formatQuery } from '@app/libs'
 
 import type {

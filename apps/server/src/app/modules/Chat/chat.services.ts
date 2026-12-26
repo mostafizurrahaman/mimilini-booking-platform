@@ -1,3 +1,4 @@
+import moment from 'moment-timezone'
 import {
   ArtistProfile,
   AuthRoles,
@@ -771,10 +772,8 @@ const getMyConversations = async (
       })
     }
   } else if (normalizedFilter === CHAT_FILTER_TYPE.TODAY) {
-    const startOfToday = new Date()
-    startOfToday.setHours(0, 0, 0, 0)
-    const endOfToday = new Date()
-    endOfToday.setHours(23, 59, 59, 999)
+    const startOfToday = moment().startOf('day').toDate()
+    const endOfToday = moment().endOf('day').toDate()
 
     andConditions.push({
       $or: [

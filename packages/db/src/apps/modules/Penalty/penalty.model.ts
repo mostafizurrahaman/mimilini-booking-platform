@@ -48,6 +48,11 @@ const penaltySchema = new Schema<IPenaltyDoc, IPenaltyModel>(
       enum: PENALTY_TIMEFRAME_TIER_VALUES,
       required: true,
     },
+    advanceRecoveryAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     penaltyAmount: {
       type: Number,
       required: true,

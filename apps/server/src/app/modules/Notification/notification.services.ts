@@ -1,3 +1,4 @@
+import { BUSINESS_TIMEZONE } from '@app/libs/timezone'
 import { Types } from 'mongoose'
 import httpStatus from 'http-status'
 import { AppError } from '@repo/shared'
@@ -37,6 +38,7 @@ const calculateTimeAgo = (date: Date): string => {
   return new Date(date).toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
+    timeZone: BUSINESS_TIMEZONE,
   })
 }
 
