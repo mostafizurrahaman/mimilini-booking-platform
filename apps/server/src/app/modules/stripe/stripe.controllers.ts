@@ -4,7 +4,7 @@ import { catchAsync, sendResponse } from '@repo/shared'
 import { verifyWebHookSignature } from '@app/libs/stripe'
 import configs from '@app/configs'
 import { stripeServices } from './stripe.services'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { logger } from '@app/libs'
 
 const handleStripeWebhookForPlatform = catchAsync(async (req, res) => {

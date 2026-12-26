@@ -15,7 +15,7 @@ import {
   DISCOUNT_TYPE_VALUES,
   promoCodeSortableFields,
 } from '@repo/db'
-import moment from 'moment'
+import moment from 'moment-timezone'
 
 const createPromoCodeSchema = z.object({
   body: z

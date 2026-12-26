@@ -10,7 +10,7 @@ import {
 import { AppError } from '@repo/shared'
 import { logger } from '@app/libs/logger'
 import httpStatus from 'http-status'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { Types } from 'mongoose'
 import { notificationServices } from '../Notification/notification.services'
 

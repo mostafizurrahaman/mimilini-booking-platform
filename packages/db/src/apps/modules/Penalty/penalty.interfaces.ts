@@ -14,6 +14,8 @@ export interface IPenalty {
   budgetTier: TPenaltyBudgetTier
   timeframeTier: TPenaltyTimeframeTier
   penaltyAmount: number
+  /** Part of penaltyAmount that is a quote advance we could not take back */
+  advanceRecoveryAmount?: number
   currency: string
   reason?: string | undefined
   isPenaltyRequired: boolean

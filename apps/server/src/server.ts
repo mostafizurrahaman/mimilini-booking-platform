@@ -1,3 +1,4 @@
+import '@app/libs/timezone'
 import { connectDB } from '@repo/db'
 import { Server } from 'http'
 import configs from './app/configs'

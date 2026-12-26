@@ -153,6 +153,171 @@ export const calculateBookingBreakdown = (
   }
 }
 
+// ==================== QUOTE BOOKINGS (20% now, 80% seven days before) ====================
+
+export const QUOTE_DEPOSIT_PERCENT = 20
+export const QUOTE_ADVANCE_PERCENT = 30
+export const QUOTE_BALANCE_DAYS_BEFORE = 7 // the 80% is charged this many days before; also the "late" window
+export const QUOTE_CREDIT_MONTHS = 36
+
+export const isQuoteLate = (hoursUntilAppointment: number): boolean =>
+  hoursUntilAppointment <= QUOTE_BALANCE_DAYS_BEFORE * 24
+
+export interface ICalculateQuoteBreakdownParams {
+  quotedAmount: number // artist price, EXCLUDING GST
+  travelFee?: number
+  parkingFee?: number
+  isArtistGstRegistered?: boolean
+  platformCommissionPercent?: number // default 20
+  gstPercent?: number // default 10
+}
+
+export interface IQuoteFinancialBreakdown {
+  servicePrice: number
+  travelFee: number
+  parkingFee: number
+  grossAmount: number
+  serviceGst: number
+  totalBookingPrice: number // what the customer pays in total (incl. GST)
+  initialDepositAmount: number // 20%
+  advanceAmount: number // 30%
+  balanceDueAmount: number // remainder (80%)
+  upfrontAmount: number // charged on accept: the deposit, or everything when booked late
+  platformCommissionPercentage: number
+  platformCommissionAmount: number
+  platformCommissionGst: number
+  totalPlatformEarnings: number
+  stripeInitialFee: number // platform pays
+  stripeAdvanceFee: number // the balance fee, taken out of the artist's 30%
+  stripeBalanceFee: number // artist pays
+  advanceNetToArtist: number // 30% - fee, sent as soon as the 80% is captured
+  artistNetPayout: number // artist's TOTAL net (advance part included)
+}
+
+/**
+ * Money maths for a quote booking. Promo codes and platform credit are not
+ * supported for quotes in v1, so the customer total equals price + GST.
+ * The balance is ALWAYS the remainder so cents never go missing.
+ */
+export const calculateQuoteBreakdown = (
+  params: ICalculateQuoteBreakdownParams & { chargeAllNow?: boolean }
+): IQuoteFinancialBreakdown => {
+  const servicePrice = Math.max(0, params.quotedAmount || 0)
+  const travelFee = Math.max(0, params.travelFee || 0)
+  const parkingFee = Math.max(0, params.parkingFee || 0)
+  const grossAmount = round2(servicePrice + travelFee + parkingFee)
+
+  const gstPercent = params.gstPercent ?? 10
+  const platformCommissionPercent = params.platformCommissionPercent ?? 20
+
+  const serviceGst = params.isArtistGstRegistered ? round2(grossAmount * (gstPercent / 100)) : 0
+  const totalBookingPrice = round2(grossAmount + serviceGst)
+
+  const initialDepositAmount = round2(totalBookingPrice * (QUOTE_DEPOSIT_PERCENT / 100))
+  const advanceAmount = round2(totalBookingPrice * (QUOTE_ADVANCE_PERCENT / 100))
+  // The 30% advance is the artist's share paid OUT of the 80%, not a separate customer charge.
+  const balanceDueAmount = round2(totalBookingPrice - initialDepositAmount)
+  const upfrontAmount = params.chargeAllNow ? totalBookingPrice : initialDepositAmount
+
+  const platformCommissionAmount = round2(servicePrice * (platformCommissionPercent / 100))
+  const platformCommissionGst = round2(platformCommissionAmount * (gstPercent / 100))
+  const totalPlatformEarnings = round2(platformCommissionAmount + platformCommissionGst)
+
+  const feeOn = (amount: number) => (amount > 0 ? round2(amount * 0.0165 + 0.3 + 1e-9) : 0)
+  let stripeInitialFee = feeOn(initialDepositAmount)
+  let stripeBalanceFee = feeOn(balanceDueAmount)
+  if (params.chargeAllNow && totalBookingPrice > 0) {
+    // One charge, one fee: split it by share.
+    const fee = feeOn(totalBookingPrice)
+    stripeInitialFee = round2((fee * initialDepositAmount) / totalBookingPrice)
+    stripeBalanceFee = round2(fee - stripeInitialFee)
+  }
+  const stripeAdvanceFee = stripeBalanceFee
+
+  const artistNetPayout = round2(
+    Math.max(0, totalBookingPrice - totalPlatformEarnings - stripeBalanceFee)
+  )
+  const advanceNetToArtist = round2(Math.max(0, advanceAmount - stripeAdvanceFee))
+
+  return {
+    servicePrice,
+    travelFee,
+    parkingFee,
+    grossAmount,
+    serviceGst,
+    totalBookingPrice,
+    initialDepositAmount,
+    advanceAmount,
+    balanceDueAmount,
+    upfrontAmount,
+    platformCommissionPercentage: platformCommissionPercent,
+    platformCommissionAmount,
+    platformCommissionGst,
+    totalPlatformEarnings,
+    stripeInitialFee,
+    stripeAdvanceFee,
+    stripeBalanceFee,
+    advanceNetToArtist,
+    artistNetPayout,
+  }
+}
+
+export type TQuoteCancelBy = 'customer' | 'artist' | 'artist_no_show'
+
+export interface IQuoteCancellationInput {
+  by: TQuoteCancelBy
+  isLate: boolean
+  depositPaid: number // 0 if not captured
+  balancePaid: number // 0 if not captured
+  depositFee: number
+  balanceFee: number
+  advanceAmount: number // artist's 30% (gross, before fee)
+}
+
+export interface IQuoteCancellationResult {
+  customerCredit: number // wallet credit
+  artistTotal: number // what the artist should end up holding
+  platformKeeps: number
+  processingFee: number // fee not given back to anyone
+}
+
+/** Who gets what when an accepted quote booking is cancelled. */
+export const calculateQuoteCancellation = (
+  input: IQuoteCancellationInput
+): IQuoteCancellationResult => {
+  const paid = round2(input.depositPaid + input.balancePaid)
+  const fees = round2(
+    (input.depositPaid > 0 ? input.depositFee : 0) + (input.balancePaid > 0 ? input.balanceFee : 0)
+  )
+
+  if (input.by === 'artist_no_show') {
+    return { customerCredit: paid, artistTotal: 0, platformKeeps: 0, processingFee: 0 }
+  }
+
+  // Professional cancels, or the customer cancels early: everything back except Stripe fees.
+  if (input.by === 'artist' || !input.isLate) {
+    const customerCredit = round2(Math.max(0, paid - fees))
+    return { customerCredit, artistTotal: 0, platformKeeps: 0, processingFee: round2(paid - customerCredit) }
+  }
+
+  // Late customer cancel: the platform keeps the deposit.
+  if (input.balancePaid <= 0) {
+    return { customerCredit: 0, artistTotal: 0, platformKeeps: input.depositPaid, processingFee: 0 }
+  }
+
+  // The artist keeps the 30%; what is left of the 80% after the fee is split in half.
+  const advance = Math.min(input.advanceAmount, input.balancePaid)
+  const processingFee = Math.min(input.balanceFee, round2(input.balancePaid - advance))
+  const pool = round2(input.balancePaid - advance - processingFee)
+  const customerCredit = round2(pool / 2)
+  return {
+    customerCredit,
+    artistTotal: round2(advance + pool - customerCredit),
+    platformKeeps: input.depositPaid,
+    processingFee,
+  }
+}
+
 export interface IArtistCancellationPenaltyResult {
   budgetTier: 'low' | 'medium' | 'high'
   timeframeTier: 'moreThan14Days' | 'sevenTo13Days' | 'within48Hours'
@@ -361,6 +526,33 @@ export const resolveCancellationNoticeTexts = (
     booking.balancePayment?.status === 'captured' &&
     (booking.balancePayment?.amount || 0) > 0
 
+  // Accepted quote bookings have their own money rules (7-day late window)
+  if (booking.source === 'quote' && isInitialPaid) {
+    const start = moment(
+      `${moment(booking.bookingDate).format('YYYY-MM-DD')} ${booking.startTime}`,
+      'YYYY-MM-DD HH:mm'
+    )
+    const hours = start.diff(moment(), 'hours', true)
+    const base = {
+      isLate: isQuoteLate(hours),
+      depositPaid: booking.initialPayment?.amount || 0,
+      balancePaid: isBalancePaid ? booking.balancePayment?.amount || 0 : 0,
+      depositFee: booking.stripeInitialFee || 0,
+      balanceFee: booking.stripeBalanceFee || 0,
+      advanceAmount: booking.advancePayment?.amount || 0,
+    }
+    const mine = calculateQuoteCancellation({ ...base, by: 'customer' })
+    const theirs = calculateQuoteCancellation({ ...base, by: 'artist' })
+    const penalty = platformSettings
+      ? calculateArtistCancellationPenalty(booking.totalBookingPrice || 0, hours, platformSettings)
+          .penaltyAmount
+      : 0
+    return {
+      displayTextForCustomerBeforeCancelling: `If you cancel now you will receive $${mine.customerCredit} AUD as Platform Credit (valid ${QUOTE_CREDIT_MONTHS} months)${mine.platformKeeps > 0 ? `. The $${mine.platformKeeps} AUD deposit is not refundable within ${QUOTE_BALANCE_DAYS_BEFORE} days of the booking` : ''}.`,
+      displayTextForProfessionalBeforeCancelling: `If you cancel now the client gets $${theirs.customerCredit} AUD back, any advance paid to you is taken back${penalty > 0 ? `, and a $${penalty} AUD penalty applies` : ''}.`,
+    }
+  }
+
   // 1. Pre-payment / Requested status (before customer pays deposit)
   if (!isInitialPaid) {
     return {
@@ -372,7 +564,7 @@ export const resolveCancellationNoticeTexts = (
   }
 
   // Calculate hours until appointment
-  const appointmentDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+  const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
   const appointmentDateTime = moment(
     `${appointmentDateStr} ${booking.startTime}`,
     'YYYY-MM-DD HH:mm'

@@ -1,3 +1,4 @@
+import { toStoredDate } from '@app/libs/timezone'
 import { notificationServices } from '../Notification/notification.services'
 import { emitBookingStatusUpdate } from '../Chat/chat.socket'
 import { sendBookingConfirmationEmail, sendProfessionalSummaryEmail } from './booking.emails'
@@ -52,6 +53,7 @@ import {
   round2,
   resolveFinalDisplayedPdfUrl,
   resolveCancellationNoticeTexts,
+  QUOTE_BALANCE_DAYS_BEFORE,
 } from './booking.utils'
 import {
   generateBookingTaxInvoice,
@@ -67,6 +69,8 @@ import {
   generateAndSaveBalanceReceiptPdf,
   generateAndSaveCreditNotePdf,
 } from './booking.pdf.generator'
+import { cancelQuoteBooking } from '../Quote/quote.cancellation'
+import { releaseQuoteAdvance } from '../../jobs/quote.jobs'
 
 export interface ICreateBookingInput {
   artist: string
@@ -595,7 +599,7 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
   const normalizedStartTime = startMoment.format('HH:mm')
   const endMoment = startMoment.clone().add(duration, 'minutes')
   const endTime = endMoment.format('HH:mm')
-  const appointmentDate = startMoment.clone().startOf('day').toDate()
+  const appointmentDate = toStoredDate(startMoment.format('YYYY-MM-DD'))
 
   // 1b. Reject if the artist has blocked this date
   await assertDateNotBlockedByArtist(
@@ -1201,6 +1205,9 @@ const customerCancelBooking = async (
   if (!isCustomer && !isAdmin) {
     throw new AppError(httpStatus.FORBIDDEN, 'Only the client can cancel this booking')
   }
+  if (booking.source === 'quote' && !isCustomer) {
+    throw new AppError(httpStatus.FORBIDDEN, 'Admin cannot cancel quote bookings')
+  }
 
   if (
     booking.status === BOOKING_STATUS.CANCELLED ||
@@ -1218,6 +1225,11 @@ const customerCancelBooking = async (
   const isBalancePaid =
     booking.balancePayment.status === PAYMENT_STAGE_STATUS.CAPTURED &&
     (booking.balancePayment.amount || 0) > 0
+
+  // Accepted quote bookings have their own money rules
+  if (booking.source === 'quote' && isInitialPaid) {
+    return cancelQuoteBooking(user, bookingId, 'customer', cancellationReason.trim())
+  }
 
   // Pre-payment cancellation (Rule 1): Customer cancels before paying/confirming -> no charge, no refund
   if (!isInitialPaid) {
@@ -1288,7 +1300,7 @@ const customerCancelBooking = async (
     }
   }
 
-  const appointmentDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+  const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
   const appointmentDateTime = moment(
     `${appointmentDateStr} ${booking.startTime}`,
     'YYYY-MM-DD HH:mm'
@@ -1681,6 +1693,9 @@ const artistCancelBooking = async (
   if (!isArtist && !isAdmin) {
     throw new AppError(httpStatus.FORBIDDEN, 'Only the assigned professional can cancel this booking')
   }
+  if (booking.source === 'quote' && !isArtist) {
+    throw new AppError(httpStatus.FORBIDDEN, 'Admin cannot cancel quote bookings')
+  }
 
   if (
     booking.status === BOOKING_STATUS.CANCELLED ||
@@ -1698,6 +1713,10 @@ const artistCancelBooking = async (
   const isBalancePaid =
     booking.balancePayment.status === PAYMENT_STAGE_STATUS.CAPTURED &&
     (booking.balancePayment.amount || 0) > 0
+
+  if (booking.source === 'quote' && isInitialPaid) {
+    return cancelQuoteBooking(user, bookingId, 'artist', cancellationReason.trim())
+  }
 
   // Pre-payment cancellation: Professional cancels before payment/confirmation -> no charge, no refund
   if (!isInitialPaid) {
@@ -1764,7 +1783,7 @@ const artistCancelBooking = async (
     }
   }
 
-  const appointmentDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+  const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
   const appointmentDateTime = moment(
     `${appointmentDateStr} ${booking.startTime}`,
     'YYYY-MM-DD HH:mm'
@@ -2066,6 +2085,9 @@ const cancelBooking = async (user: IUser, bookingId: string, cancellationReason?
   }
 
   // Admin cancellation
+  if (booking.source === 'quote') {
+    throw new AppError(httpStatus.FORBIDDEN, 'Admin cannot cancel quote bookings')
+  }
   if (booking.promoCode && booking.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
     await PromoCode.findByIdAndUpdate(booking.promoCode, { $inc: { usageCount: -1 } })
     await PromoCodeUsage.deleteOne({
@@ -2437,6 +2459,13 @@ const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: stri
     throw new AppError(httpStatus.BAD_REQUEST, 'Remaining balance is already paid')
   }
 
+  if (
+    booking.source === 'quote' &&
+    booking.balancePayment.status === PAYMENT_STAGE_STATUS.PROCESSING
+  ) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'The balance payment is already being processed')
+  }
+
   if (booking.initialPayment.status !== PAYMENT_STAGE_STATUS.CAPTURED) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
@@ -2654,6 +2683,8 @@ const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: stri
         logger.warn('[Booking Notification] Failed to notify parties of balance payment:', notifErr)
       }
 
+      if (booking.source === 'quote') await releaseQuoteAdvance(booking._id.toString())
+
       emitBookingStatusUpdate(booking)
 
       return {
@@ -2843,7 +2874,7 @@ const issueCustomerStripeInvoice = async (booking: any) => {
       const artistAbnText = artistProfile?.abn ? `, ABN: ${artistProfile.abn}` : ''
 
       const siteTitle = configs.site?.name || 'Stunner alert'
-      const appointmentDateStr = `${moment.utc(booking.bookingDate).format('DD MMM YYYY')}, ${booking.startTime}`
+      const appointmentDateStr = `${moment(booking.bookingDate).format('DD MMM YYYY')}, ${booking.startTime}`
 
       let dueDateUnix: number | undefined
       if (booking.balancePayment?.dueDate) {
@@ -2870,6 +2901,11 @@ const issueCustomerStripeInvoice = async (booking: any) => {
         bookingGroupId
       )
 
+      const isQuote = booking.source === 'quote'
+      const balanceTiming = isQuote
+        ? `${QUOTE_BALANCE_DAYS_BEFORE} days prior to appointment`
+        : '24 hours prior to appointment'
+
       // Create draft first with custom fields, footer, and full breakdown description
       const stripeInvoice = await stripe.invoices.create({
         customer: stripeCustomerId,
@@ -2891,7 +2927,7 @@ const issueCustomerStripeInvoice = async (booking: any) => {
             ),
           },
         ],
-        footer: `${siteTitle} - Official Tax Invoice. All prices in AUD and include 10% Australian GST (where applicable). Remaining 80% balance is automatically charged 24 hours prior to appointment.`,
+        footer: `${siteTitle} - Official Tax Invoice. All prices in AUD and include 10% Australian GST (where applicable). Remaining 80% balance is automatically charged ${balanceTiming}.`,
         metadata: {
           bookingNumber: booking.bookingNumber,
           bookingGroupId,
@@ -3326,6 +3362,7 @@ const issueArtistRctiStripeInvoice = async (booking: any) => {
           basis?: string
           amount: number
           isAbsorbed?: boolean
+          isNote?: boolean
         }> = [
           {
             description: `Platform Facilitation Commission (${booking.platformCommissionPercentage || 20}%)`,
@@ -3353,6 +3390,17 @@ const issueArtistRctiStripeInvoice = async (booking: any) => {
             basis: 'Absorbed by Stunner Alert',
             amount: 0,
             isAbsorbed: true,
+          })
+        }
+
+        if (booking.source === 'quote' && booking.advancePayment) {
+          const advanceNet = round2(
+            (booking.advancePayment.amount || 0) - (booking.stripeAdvanceFee || 0)
+          )
+          deductions.push({
+            description: `Of the net payout, $${advanceNet.toFixed(2)} is the 30% advance paid when the balance was captured`,
+            amount: 0,
+            isNote: true,
           })
         }
 
@@ -3988,6 +4036,13 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
       throw new AppError(httpStatus.FORBIDDEN, 'Only the assigned professional can accept this booking')
     }
 
+    if (booking.source === 'quote') {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'This is a quote request. Send a price with PATCH /quotes/:id/price instead of accepting it.'
+      )
+    }
+
     if (booking.status !== BOOKING_STATUS.REQUESTED) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
@@ -4006,7 +4061,7 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
     }
 
     // 1. Edge Case: Validate that scheduled appointment time is in the future
-    const appointmentDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+    const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
     const appointmentDateTime = moment.tz(
       `${appointmentDateStr} ${booking.startTime}`,
       'YYYY-MM-DD HH:mm',
@@ -4045,7 +4100,7 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
     }
 
     // Edge Case: Schedule conflict & blocked dates check before accepting
-    const appointmentDate = moment(booking.bookingDate).startOf('day').toDate()
+    const appointmentDate = toStoredDate(moment(booking.bookingDate).format('YYYY-MM-DD'))
     const conflict = await Booking.findOne({
       _id: { $ne: booking._id },
       artist: booking.artist,
@@ -4455,7 +4510,7 @@ const completeBooking = async (
 
   // Appointment date & time validation: Service cannot be completed before scheduled commencement
   if (booking.bookingDate && booking.startTime) {
-    const appointmentDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+    const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
     const appointmentDateTime = moment.tz(
       `${appointmentDateStr} ${booking.startTime}`,
       'YYYY-MM-DD HH:mm',
@@ -4600,8 +4655,25 @@ const customerSign = async (
   booking.completionDetails!.customerSignature = payload.customerSignature
   booking.completionDetails!.signedAt = new Date()
 
-  // Release held artist payout to Connected Account upon customer sign
-  const netPayout = booking.artistNetPayout || 0
+  // Release held artist payout to Connected Account upon customer sign.
+  // Quote bookings: the advance may already have been sent (release job), so pay only the rest.
+  // If it has NOT been sent yet, this payout carries it and we mark it released so it is never paid twice.
+  const advanceNet =
+    booking.source === 'quote' && booking.advancePayment
+      ? round2(Math.max(0, (booking.advancePayment.amount || 0) - (booking.stripeAdvanceFee || 0)))
+      : 0
+  const advanceAlreadySent = Boolean(booking.advancePayment?.releasedAt)
+  const netPayout = round2(
+    Math.max(0, (booking.artistNetPayout || 0) - (advanceAlreadySent ? advanceNet : 0))
+  )
+  if (
+    booking.source === 'quote' &&
+    booking.advancePayment &&
+    !advanceAlreadySent &&
+    booking.advancePayment.status === PAYMENT_STAGE_STATUS.CAPTURED
+  ) {
+    booking.advancePayment.releasedAt = new Date()
+  }
   const txnId = `TXN-${booking.bookingNumber}-SIGN-PAYOUT`
   const existingPayoutTxn = await PaymentTransaction.findOne({ transactionId: txnId })
   if (existingPayoutTxn?.status === PAYMENT_STATUS.SUCCEEDED || existingPayoutTxn?.stripeTransferId) {
@@ -4766,7 +4838,7 @@ const requestReschedule = async (
 
   assertNotRefundedOrFailedPayment(booking, 'reschedule booking')
 
-  const currentApptDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+  const currentApptDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
   const currentApptDateTime = moment(
     `${currentApptDateStr} ${booking.startTime}`,
     'YYYY-MM-DD HH:mm'
@@ -4799,6 +4871,7 @@ const requestReschedule = async (
   if (requestedDateMoment.isBefore(moment().startOf('day'))) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Rescheduled date cannot be in the past')
   }
+  const requestedDate = toStoredDate(payload.newDate)
 
   const startMoment = moment(payload.newStartTime.trim(), [
     'HH:mm',
@@ -4822,7 +4895,7 @@ const requestReschedule = async (
   }
 
   // 1. Cannot reschedule to the exact same appointment date and time as currently scheduled
-  const currentScheduledDate = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+  const currentScheduledDate = moment(booking.bookingDate).format('YYYY-MM-DD')
   if (currentScheduledDate === payload.newDate && booking.startTime === normalizedNewStartTime) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
@@ -4832,7 +4905,7 @@ const requestReschedule = async (
 
   // 2. Cannot send duplicate reschedule request if one is already pending for this same date and time
   if (booking.rescheduleRequest && booking.rescheduleRequest.status === 'pending') {
-    const existingRescheduleDate = moment.utc(booking.rescheduleRequest.newDate).format('YYYY-MM-DD')
+    const existingRescheduleDate = moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD')
     if (
       existingRescheduleDate === payload.newDate &&
       booking.rescheduleRequest.newStartTime === normalizedNewStartTime
@@ -4913,7 +4986,7 @@ const requestReschedule = async (
       const dailyCount = await Booking.countDocuments({
         _id: { $ne: booking._id },
         artist: booking.artist,
-        bookingDate: requestedDateMoment.toDate(),
+        bookingDate: requestedDate,
         status: {
           $in: [
             BOOKING_STATUS.REQUESTED,
@@ -4936,7 +5009,7 @@ const requestReschedule = async (
   const conflict = await Booking.findOne({
     _id: { $ne: booking._id },
     artist: booking.artist,
-    bookingDate: requestedDateMoment.toDate(),
+    bookingDate: requestedDate,
     status: {
       $in: [
         BOOKING_STATUS.REQUESTED,
@@ -4962,7 +5035,7 @@ const requestReschedule = async (
     artist: booking.artist,
     status: { $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED] },
     'rescheduleRequest.status': 'pending',
-    'rescheduleRequest.newDate': requestedDateMoment.toDate(),
+    'rescheduleRequest.newDate': requestedDate,
     'rescheduleRequest.newStartTime': { $lt: newEndTime },
     'rescheduleRequest.newEndTime': { $gt: normalizedNewStartTime },
   })
@@ -4979,7 +5052,7 @@ const requestReschedule = async (
   booking.rescheduleRequest = {
     requestedBy: user._id as any,
     requestedByRole,
-    newDate: requestedDateMoment.toDate(),
+    newDate: requestedDate,
     newStartTime: normalizedNewStartTime,
     newEndTime,
     reason: payload.reason,
@@ -5058,7 +5131,7 @@ const respondReschedule = async (
     ? moment().diff(moment(requestCreatedAt), 'hours', true) >= 24
     : false
 
-  const apptDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+  const apptDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
   const apptDateTime = moment.tz(
     `${apptDateStr} ${booking.startTime}`,
     'YYYY-MM-DD HH:mm',
@@ -5132,7 +5205,7 @@ const respondReschedule = async (
 
     await assertDateNotBlockedByArtist(
       booking.artist,
-      moment.utc(booking.rescheduleRequest.newDate).format('YYYY-MM-DD'),
+      moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD'),
       'Cannot accept reschedule: This time slot conflicts with the professional blocked schedule.'
     )
 
@@ -5151,7 +5224,10 @@ const respondReschedule = async (
       second: 0,
       millisecond: 0,
     })
-    booking.balancePayment.dueDate = newAppointmentMoment.clone().subtract(24, 'hours').toDate()
+    booking.balancePayment.dueDate = newAppointmentMoment
+      .clone()
+      .subtract(booking.source === 'quote' ? QUOTE_BALANCE_DAYS_BEFORE * 24 : 24, 'hours')
+      .toDate()
   } else {
     booking.rescheduleRequest.status = 'declined'
     booking.rescheduleRequest.respondedAt = new Date()
@@ -5324,7 +5400,7 @@ const reportCustomerNoShow = async (
     )
   }
 
-  const appointmentDateStr = moment.utc(booking.bookingDate).format('YYYY-MM-DD')
+  const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
   const appointmentDateTime = moment(
     `${appointmentDateStr} ${booking.startTime}`,
     'YYYY-MM-DD HH:mm'
@@ -5452,6 +5528,15 @@ const verifyCustomerNoShow = async (
     )
   }
 
+  if (
+    String(booking.noShowDetails.reportedBy) === String((booking.customer as any)._id)
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'This is a professional no-show report; use verify-artist-no-show'
+    )
+  }
+
   booking.noShowDetails.verifiedBy = adminUser._id
   booking.noShowDetails.verifiedAt = new Date()
   booking.noShowDetails.isApproved = payload.isApproved
@@ -5462,7 +5547,15 @@ const verifyCustomerNoShow = async (
 
     // Release 100% protected net payout to artist Stripe Connected Account!
     const artistAccount = await Account.findOne({ user: booking.artist._id })
-    const netPayout = booking.artistNetPayout || 0
+    // Quote bookings: the 30% advance may already be with the artist, pay only the rest
+    const advanceNet =
+      booking.source === 'quote' && booking.advancePayment?.releasedAt
+        ? round2((booking.advancePayment.amount || 0) - (booking.stripeAdvanceFee || 0))
+        : 0
+    const netPayout = round2(Math.max(0, (booking.artistNetPayout || 0) - advanceNet))
+    if (booking.source === 'quote' && booking.advancePayment && !booking.advancePayment.releasedAt) {
+      booking.advancePayment.releasedAt = new Date() // this payout carries the advance
+    }
     const isBalanceSettled =
       (booking.balancePayment?.amount || 0) === 0 ||
       booking.balancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED
@@ -6401,7 +6494,7 @@ const getRecentBookingsAdmin = async (queryLimit = 6) => {
       bookingDate: b.bookingDate,
       startTime: b.startTime,
       date: b.bookingDate
-        ? moment.utc(b.bookingDate).format('MMM D, YYYY')
+        ? moment(b.bookingDate).format('MMM D, YYYY')
         : moment(b.createdAt).tz('Australia/Sydney').format('MMM D, YYYY'),
       createdAt: b.createdAt,
     }

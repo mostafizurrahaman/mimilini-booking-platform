@@ -1,6 +1,7 @@
+import { BUSINESS_TIMEZONE } from '@app/libs/timezone'
 import { Types, isValidObjectId } from 'mongoose'
 import httpStatus from 'http-status'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { AppError } from '@repo/shared'
 import { reportServices } from '@app/modules/Report/report.services'
 import {
@@ -106,7 +107,7 @@ const getAdminDashboardOverview = async (timeframe: 'daily' | 'weekly' | 'monthl
     },
     {
       $group: {
-        _id: { $month: '$createdAt' },
+        _id: { $month: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
         revenue: { $sum: '$totalBookingPrice' },
         commission: { $sum: '$platformCommissionAmount' },
       },
@@ -438,7 +439,7 @@ const getAdminRefundDetails = async (id: string) => {
       email: (booking.customer as any)?.email || '',
       phoneNumber: (booking.customer as any)?.phone || 'N/A',
       bookingDate: booking.bookingDate
-        ? moment.utc(booking.bookingDate).format('MMMM D, YYYY')
+        ? moment(booking.bookingDate).format('MMMM D, YYYY')
         : moment(booking.createdAt).tz('Australia/Sydney').format('MMMM D, YYYY'),
       paymentMethod: booking.stripePaymentMethodId ? 'Visa •••• 4242' : 'Platform Credit',
       transactionId: booking.initialPayment?.stripePaymentIntentId || `txn_${booking.bookingNumber}`,
@@ -449,7 +450,7 @@ const getAdminRefundDetails = async (id: string) => {
       businessName: artistProfile?.businessName || (booking.artist as any)?.name || 'Studio',
       serviceCategory: categoryDoc?.name || 'Beauty & Wellness',
       serviceName: (booking.service as any)?.name || 'Beauty Service',
-      appointmentDate: moment.utc(booking.bookingDate).format('MMMM D, YYYY'),
+      appointmentDate: moment(booking.bookingDate).format('MMMM D, YYYY'),
       appointmentTime: `${booking.startTime} — ${booking.endTime}`,
     },
 
@@ -563,7 +564,7 @@ const getAdminFinanceOverview = async (query: {
     },
     {
       $group: {
-        _id: { $month: '$createdAt' },
+        _id: { $month: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
         revenue: { $sum: '$totalBookingPrice' },
         commission: { $sum: '$platformCommissionAmount' },
       },

@@ -146,7 +146,7 @@ export const generateBookingTaxInvoice = (
     invoiceNumber: `INV-${booking.bookingNumber}`,
     bookingNumber: booking.bookingNumber,
     issueDate: moment(booking.createdAt || new Date()).tz('Australia/Sydney').format('YYYY-MM-DD HH:mm:ss'),
-    appointmentDate: `${moment.utc(booking.bookingDate).format('YYYY-MM-DD')} ${booking.startTime}`,
+    appointmentDate: `${moment(booking.bookingDate).format('YYYY-MM-DD')} ${booking.startTime}`,
     currency: 'AUD',
 
     seller: {

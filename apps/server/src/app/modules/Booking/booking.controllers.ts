@@ -3,6 +3,7 @@ import httpStatus from 'http-status'
 import { getUserFromRequest } from '@app/libs'
 import { BOOKING_STATUS } from '@repo/db'
 import { bookingServices } from './booking.services'
+import { reportArtistNoShow, verifyArtistNoShow } from '../Quote/quote.cancellation'
 
 const checkoutPreview = catchAsync(async (req, res) => {
   const user = await getUserFromRequest(req)
@@ -309,6 +310,28 @@ const getArtistInboxSummary = catchAsync(async (req, res) => {
   })
 })
 
+const reportArtistNoShowHandler = catchAsync(async (req, res) => {
+  const user = await getUserFromRequest(req)
+  const result = await reportArtistNoShow(user, req.params.id as string, req.body)
+  sendResponse(res, {
+    success: true,
+    statusCode: httpStatus.OK,
+    message: result.message,
+    data: result.booking,
+  })
+})
+
+const verifyArtistNoShowHandler = catchAsync(async (req, res) => {
+  const user = await getUserFromRequest(req)
+  const result = await verifyArtistNoShow(user, req.params.id as string, req.body)
+  sendResponse(res, {
+    success: true,
+    statusCode: httpStatus.OK,
+    message: result.message,
+    data: result.booking,
+  })
+})
+
 const reportCustomerNoShow = catchAsync(async (req, res) => {
   const user = await getUserFromRequest(req)
   const result = await bookingServices.reportCustomerNoShow(
@@ -439,6 +462,8 @@ export const bookingControllers = {
   respondReschedule,
   getArtistInboxSummary,
   reportCustomerNoShow,
+  reportArtistNoShow: reportArtistNoShowHandler,
+  verifyArtistNoShow: verifyArtistNoShowHandler,
   verifyCustomerNoShow,
   getAllBookingsAdmin,
   getRecentBookingsAdmin,

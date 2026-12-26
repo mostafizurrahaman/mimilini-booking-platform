@@ -1,3 +1,4 @@
+import '@app/libs/timezone'
 import express, { type Request, type Response } from 'express'
 import cors from 'cors'
 import morgan from 'morgan'

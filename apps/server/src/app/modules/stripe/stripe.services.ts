@@ -24,10 +24,11 @@ import {
 import { AppError } from '@repo/shared'
 import Stripe from 'stripe'
 import httpStatus from 'http-status'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { stripe } from '@app/libs/stripe'
 import { walletServices } from '../Wallet/wallet.services'
 import { bookingServices } from '../Booking/booking.services'
+import { releaseQuoteAdvance } from '../../jobs/quote.jobs'
 import { calculateArtistCancellationPenalty, round2 } from '../Booking/booking.utils'
 
 // Account Updated Event:
@@ -113,6 +114,11 @@ const handlePaymentIntentSucceeded = async (paymentIntent: Stripe.PaymentIntent)
     logger.warn(`[Stripe Webhook] Booking not found for bookingNumber: ${bookingNumber}`)
     return
   }
+
+  // Quote accept writes the booking itself; a webhook arriving first must not confirm it half-filled
+  if (booking.source === 'quote' && metadata.source === 'quote') return
+  // Never revive a cancelled quote booking
+  if (booking.source === 'quote' && booking.status === BOOKING_STATUS.CANCELLED) return
 
   if (txnType === PAYMENT_TRANSACTION_TYPE.INITIAL_20) {
     if (booking.initialPayment.status !== PAYMENT_STAGE_STATUS.CAPTURED) {
@@ -224,6 +230,7 @@ const handlePaymentIntentSucceeded = async (paymentIntent: Stripe.PaymentIntent)
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     )
+    if (booking.source === 'quote') await releaseQuoteAdvance(booking._id.toString())
     logger.info(`[Stripe Webhook] 80% Balance payment confirmed for booking ${bookingNumber}`)
   }
 }
@@ -238,6 +245,8 @@ const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
     logger.info(`[Stripe Webhook] No booking matched for invoice ${invoice.id}`)
     return
   }
+
+  if (booking.source === 'quote' && booking.status === BOOKING_STATUS.CANCELLED) return
 
   // Idempotent: If balance was already captured via app/card, ignore
   if (booking.balancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
@@ -261,6 +270,7 @@ const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
 
   // Issue official RCTI for the artist
   await bookingServices.issueArtistRctiStripeInvoice(booking)
+  if (booking.source === 'quote') await releaseQuoteAdvance(booking._id.toString())
 
   const transferGroup =
     booking.bookingGroupId || invoice.metadata?.bookingGroupId || `GRP-${booking.bookingNumber}`
@@ -310,6 +320,9 @@ const handlePaymentIntentFailed = async (paymentIntent: Stripe.PaymentIntent) =>
 
   const booking = await Booking.findOne({ bookingNumber })
   if (!booking) return
+
+  // A declined card on quote accept must leave the quote open so the client can try another card
+  if (booking.source === 'quote' && metadata.source === 'quote') return
 
   if (txnType === PAYMENT_TRANSACTION_TYPE.INITIAL_20) {
     // Rollback wallet credit if used
@@ -624,8 +637,10 @@ const handleCheckoutSessionCompleted = async (session: Stripe.Checkout.Session) 
 
       // Create PaymentTransaction audit record for penalty settlement
       const paymentIntentId = penalty.stripePaymentIntentId || null
-      const marketplaceFee = round2(penalty.penaltyAmount / 1.1)
-      const marketplaceFeeGst = round2(penalty.penaltyAmount - marketplaceFee)
+      // A retrieved quote advance is not a platform fee, so no GST split on that part
+      const feePortion = round2(penalty.penaltyAmount - (penalty.advanceRecoveryAmount || 0))
+      const marketplaceFee = round2(feePortion / 1.1)
+      const marketplaceFeeGst = round2(feePortion - marketplaceFee)
 
       const existingTxn = await PaymentTransaction.findOne({
         $or: [

@@ -19,7 +19,7 @@ import httpStatus from 'http-status'
 import { AppError, getUserFromRequest } from '@repo/shared'
 import { logger } from '@app/libs/logger'
 import type { PipelineStage } from 'mongoose'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { availabilityServices } from '../Availability/availability.services'
 import { calculateDistanceKm } from '../Booking/booking.utils'
 import { notificationServices } from '../Notification/notification.services'
@@ -2101,13 +2101,8 @@ const getArtistDetails = async (
   const bookingsByDate: Record<string, Array<{ startTime: string; endTime: string }>> = {}
   for (const bkg of rangeBookings) {
     const dStr = moment(bkg.bookingDate).format('YYYY-MM-DD')
-    const utcStr = moment.utc(bkg.bookingDate).format('YYYY-MM-DD')
     if (!bookingsByDate[dStr]) bookingsByDate[dStr] = []
     bookingsByDate[dStr].push(bkg)
-    if (utcStr !== dStr) {
-      if (!bookingsByDate[utcStr]) bookingsByDate[utcStr] = []
-      bookingsByDate[utcStr].push(bkg)
-    }
   }
 
   const isVacationOnDate = (dStr: string) => {

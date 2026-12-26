@@ -1,3 +1,4 @@
+import { BUSINESS_TIMEZONE } from '@app/libs/timezone'
 import {
   Booking,
   User,
@@ -7,7 +8,7 @@ import {
   AuthRoles,
   BOOKING_STATUS,
 } from '@repo/db'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { Types } from 'mongoose'
 import type {
   TReportTimeframe,
@@ -46,7 +47,7 @@ const getUserGrowth = async (
       },
       {
         $group: {
-          _id: { $dayOfMonth: '$createdAt' },
+          _id: { $dayOfMonth: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
           count: { $sum: 1 },
         },
       },
@@ -113,7 +114,7 @@ const getUserGrowth = async (
       },
       {
         $group: {
-          _id: { $year: '$createdAt' },
+          _id: { $year: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
           count: { $sum: 1 },
         },
       },
@@ -146,7 +147,7 @@ const getUserGrowth = async (
     },
     {
       $group: {
-        _id: { $month: '$createdAt' },
+        _id: { $month: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
         count: { $sum: 1 },
       },
     },
@@ -187,8 +188,8 @@ const getBookingAnalytics = async (months: number = 6): Promise<IBookingStatusBr
     {
       $group: {
         _id: {
-          year: { $year: '$createdAt' },
-          month: { $month: '$createdAt' },
+          year: { $year: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
+          month: { $month: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
           status: '$status',
         },
         count: { $sum: 1 },
@@ -285,7 +286,7 @@ const getRevenueAnalytics = async (year: number = moment().year()) => {
     },
     {
       $group: {
-        _id: { $month: '$createdAt' },
+        _id: { $month: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
         grossRevenue: { $sum: '$totalBookingPrice' },
         commission: { $sum: '$platformCommissionAmount' },
         stripeFees: {

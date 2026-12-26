@@ -18,7 +18,7 @@ import type {
   TGetAllActiveBannerQueryParamsType,
   TUpdateStatusPayloadType,
 } from './banner.validations'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import {
   deleteSingleFileFromS3,
   uploadSingleFileToS3,

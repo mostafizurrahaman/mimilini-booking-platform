@@ -18,6 +18,7 @@ import { waitlistRoutes } from '@app/modules/Waitlist/waitlist.routes'
 import { paymentMethodRoutes } from '@app/modules/PaymentMethod/payment-method.routes'
 import { walletRoutes } from '@app/modules/Wallet/wallet.routes'
 import { bookingRoutes } from '@app/modules/Booking/booking.routes'
+import { quoteRoutes } from '@app/modules/Quote/quote.routes'
 import { penaltyRoutes } from '@app/modules/Penalty/penalty.routes'
 import { chatRoutes } from '@app/modules/Chat/chat.routes'
 import { reviewRoutes } from '@app/modules/Review/review.routes'
@@ -113,6 +114,10 @@ const routes = [
   {
     path: '/bookings',
     route: bookingRoutes,
+  },
+  {
+    path: '/quotes',
+    route: quoteRoutes,
   },
   {
     path: '/penalties',

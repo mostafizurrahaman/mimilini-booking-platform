@@ -5,7 +5,7 @@ import {
   type TPaymentStatus,
   type TPaymentTransactionType,
 } from '@repo/db'
-import moment from 'moment'
+import moment from 'moment-timezone'
 import { Types } from 'mongoose'
 
 export interface ITransactionQuery {

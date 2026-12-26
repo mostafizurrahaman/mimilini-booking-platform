@@ -1,5 +1,7 @@
 import { Document, Types } from 'mongoose'
 import type {
+  TBookingSource,
+  TQuoteStatus,
   TBookingStatus,
   TPaymentStageStatus,
   TVisitType,
@@ -23,6 +25,33 @@ export interface IPaymentStage {
   failedAt?: Date | null | undefined
   dueDate?: Date | null | undefined
   rectificationDeadline?: Date | null | undefined
+}
+
+export interface IQuoteDetails {
+  status: TQuoteStatus
+  eventType?: string | null | undefined
+  requirements: string
+  budgetMin?: number | null | undefined
+  budgetMax?: number | null | undefined
+  quotedAmount?: number | null | undefined // AUD, excluding GST
+  quotedNote?: string | null | undefined
+  quotedAt?: Date | null | undefined
+  validUntil?: Date | null | undefined // customer must accept before this
+  respondBy?: Date | null | undefined // artist must price before this
+  closedReason?: string | null | undefined
+}
+
+export interface IAdvancePayment extends IPaymentStage {
+  releaseDate?: Date | null | undefined // when the platform sends it to the artist
+  releasedAt?: Date | null | undefined
+  stripeTransferId?: string | null | undefined
+  refundable: boolean // always false when the customer leaves
+}
+
+export interface IAdvanceConsent {
+  agreedAt: Date
+  ip?: string | null | undefined
+  textVersion: string
 }
 
 export interface IBooking {
@@ -66,6 +95,13 @@ export interface IBooking {
 
   // 80% Balance Payment:
   balancePayment: IPaymentStage
+
+  // Quote bookings (source = 'quote'). Normal bookings leave these empty.
+  source?: TBookingSource | null | undefined
+  quote?: IQuoteDetails | null | undefined
+  advancePayment?: IAdvancePayment | null | undefined
+  advanceConsent?: IAdvanceConsent | null | undefined
+  stripeAdvanceFee?: number | undefined // Absorbed by artist
 
   // Saved Payment Details:
   stripeCustomerId?: string | null | undefined
