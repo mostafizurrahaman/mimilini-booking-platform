@@ -18,6 +18,9 @@ const slotCheckQuerySchema = z.object({
     startTime: hhmm('Start Time'),
     endTime: hhmm('End Time'),
     quoteId: optionalString('Quote ID'),
+    // Home visit: send both, so the times are read in the address's timezone.
+    visitType: z.enum(VISIT_TYPE_VALUES as [string, ...string[]]).optional(),
+    address: optionalString('Address ID'),
   }),
 })
 

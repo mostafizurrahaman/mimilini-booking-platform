@@ -23,6 +23,8 @@ import { round2 } from '../modules/Booking/booking.utils'
 import { processExpiredQuotes, processQuoteAdvanceReleases, releaseQuoteAdvance } from './quote.jobs'
 import { retryFailedQuoteBalances } from '../modules/Quote/quote.cancellation'
 import moment from 'moment-timezone'
+import { BUSINESS_TIMEZONE, parseInZone } from '@repo/db'
+import { bookingStart } from '@app/libs/timezone'
 
 /**
  * 24-Hour Prior Balance Capture Job:
@@ -602,12 +604,7 @@ export const processExpiredRequestedBookings = async () => {
 
       let isPastAppointment = false
       if (booking.bookingDate && booking.startTime) {
-        const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-        const appointmentDateTime = moment.tz(
-          `${appointmentDateStr} ${booking.startTime}`,
-          'YYYY-MM-DD HH:mm',
-          'Australia/Sydney'
-        )
+        const appointmentDateTime = bookingStart(booking)
         if (appointmentDateTime.isValid() && appointmentDateTime.isSameOrBefore(nowSydney)) {
           isPastAppointment = true
         }
@@ -762,12 +759,7 @@ export const processExpiredRescheduleRequests = async () => {
       // Check original appointment time
       let isWithin2hOfAppt = false
       if (booking.bookingDate && booking.startTime) {
-        const apptDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-        const apptDateTime = moment.tz(
-          `${apptDateStr} ${booking.startTime}`,
-          'YYYY-MM-DD HH:mm',
-          'Australia/Sydney'
-        )
+        const apptDateTime = bookingStart(booking)
         if (apptDateTime.isValid()) {
           const hoursUntilAppt = apptDateTime.diff(nowSydney, 'hours', true)
           if (hoursUntilAppt <= 2) {
@@ -779,11 +771,10 @@ export const processExpiredRescheduleRequests = async () => {
       // Check requested new appointment time
       let isWithin2hOfNewTime = false
       if (booking.rescheduleRequest.newDate && booking.rescheduleRequest.newStartTime) {
-        const newDateStr = moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD')
-        const newDateTime = moment.tz(
-          `${newDateStr} ${booking.rescheduleRequest.newStartTime}`,
-          'YYYY-MM-DD HH:mm',
-          'Australia/Sydney'
+        const newDateTime = parseInZone(
+          moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD'),
+          booking.rescheduleRequest.newStartTime,
+          booking.timezone || BUSINESS_TIMEZONE
         )
         if (newDateTime.isValid()) {
           const hoursUntilNew = newDateTime.diff(nowSydney, 'hours', true)
@@ -1022,8 +1013,7 @@ export const processUpcomingBookingReminders = async () => {
     if (candidates.length === 0) return
 
     for (const booking of candidates) {
-      const dateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-      const appointmentStart = moment(`${dateStr} ${booking.startTime}`, 'YYYY-MM-DD HH:mm')
+      const appointmentStart = bookingStart(booking)
       if (!appointmentStart.isValid()) continue
 
       const hoursUntilStart = appointmentStart.diff(now, 'hours', true)

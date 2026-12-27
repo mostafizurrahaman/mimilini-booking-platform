@@ -11,6 +11,7 @@ import {
   VISIT_TYPE,
   VISIT_TYPE_VALUES,
 } from './booking.constants'
+import { getBookingTimes } from './booking.time'
 
 const paymentStageSchema = new Schema(
   {
@@ -206,6 +207,11 @@ const bookingSchema = new Schema<IBookingDoc>(
       type: Number,
       required: true,
       min: 1,
+    },
+    /** IANA zone of the place of service. Empty on old records (treated as Sydney). */
+    timezone: {
+      type: String,
+      trim: true,
     },
     guestCount: {
       type: Number,
@@ -447,6 +453,9 @@ const bookingSchema = new Schema<IBookingDoc>(
   {
     timestamps: true,
     versionKey: false,
+    // Every booking sent to a client carries timezone, bookingDateLocal, startAt and endAt.
+    toJSON: { transform: (_doc, ret) => Object.assign(ret, getBookingTimes(ret)) },
+    toObject: { transform: (_doc, ret) => Object.assign(ret, getBookingTimes(ret)) },
   }
 )
 

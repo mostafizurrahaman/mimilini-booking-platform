@@ -19,6 +19,9 @@ import type {
   TGetAllAvailabilityQueryParamsType,
 } from './availability.validations'
 import moment from 'moment-timezone'
+import { HOLDS_SLOT_FILTER } from '@repo/db'
+import { getArtistTimezone, getServiceTimezone } from '@app/libs/timezone'
+import { toArtistClock } from '@app/libs/booking-overlap'
 import {
   findScheduleUpdateBookingConflict,
   getBreakTimesValidationError,
@@ -204,14 +207,16 @@ const updateAvailability = async (user: IUser, payload: TUpdateAvailabilityPaylo
     }
 
     // Prevent schedule reductions/breaks that conflict with active upcoming bookings
+    const artistTimezone = await getArtistTimezone(user?._id)
     const queryFromDate = moment
-      .tz(existingScheduled.timezone)
+      .tz(artistTimezone)
       .startOf('day')
       .subtract(1, 'day')
       .toDate()
 
     const activeBookings = await Booking.find({
       artist: user?._id,
+      ...HOLDS_SLOT_FILTER,
       bookingDate: { $gte: queryFromDate },
       status: {
         $nin: [
@@ -222,14 +227,14 @@ const updateAvailability = async (user: IUser, payload: TUpdateAvailabilityPaylo
         ],
       },
     })
-      .select('bookingNumber bookingDate startTime endTime')
+      .select('bookingNumber bookingDate startTime endTime timezone')
       .lean()
 
     const conflictMessage = findScheduleUpdateBookingConflict(
       existingWeeklySchedule,
       proposedDays,
-      activeBookings,
-      existingScheduled.timezone
+      toArtistClock(activeBookings, artistTimezone),
+      artistTimezone
     )
 
     if (conflictMessage) {
@@ -397,6 +402,7 @@ const getArtistAvailableDaysInMonth = async (artistId: string, monthStr?: string
     artistUserId = artistProfile.user.toString()
   }
 
+  const artistTimezone = await getArtistTimezone(artistUserId)
   const availability = await Availability.findOne({ user: artistUserId })
   if (!availability) {
     throw new AppError(httpStatus.NOT_FOUND, 'Artist has not set up availability schedule.')
@@ -420,7 +426,11 @@ const getArtistAvailableDaysInMonth = async (artistId: string, monthStr?: string
   // 2. Fetch all active bookings in this month
   const monthBookings = await Booking.find({
     artist: artistUserId,
-    bookingDate: { $gte: startOfMonthDate, $lte: endOfMonthDate },
+    ...HOLDS_SLOT_FILTER,
+    bookingDate: {
+      $gte: moment(startOfMonthDate).subtract(1, 'day').toDate(),
+      $lte: moment(endOfMonthDate).add(1, 'day').toDate(),
+    },
     status: {
       $nin: [
         BOOKING_STATUS.CANCELLED,
@@ -428,17 +438,17 @@ const getArtistAvailableDaysInMonth = async (artistId: string, monthStr?: string
       ],
     },
   })
-    .select('bookingDate startTime endTime status')
+    .select('bookingDate startTime endTime status timezone')
     .lean()
 
   const bookingsByDate: Record<string, typeof monthBookings> = {}
-  for (const bkg of monthBookings) {
+  for (const bkg of toArtistClock(monthBookings, artistTimezone)) {
     const dStr = moment(bkg.bookingDate).format('YYYY-MM-DD')
     if (!bookingsByDate[dStr]) bookingsByDate[dStr] = []
     bookingsByDate[dStr].push(bkg)
   }
 
-  const todayStr = moment().format('YYYY-MM-DD')
+  const todayStr = moment().tz(artistTimezone).format('YYYY-MM-DD')
   const dayNameMapping: Record<number, string> = {
     0: 'sunday',
     1: 'monday',
@@ -662,14 +672,15 @@ const getArtistAvailableDaysInMonth = async (artistId: string, monthStr?: string
 const getArtistAvailableSlotsForDate = async (
   artistId: string,
   dateStr?: string,
-  serviceDurationMinutes = 60
+  serviceDurationMinutes = 60,
+  addressId?: string
 ) => {
-  const targetDate = dateStr ? moment(dateStr, 'YYYY-MM-DD') : moment()
+  let targetDate = dateStr ? moment(dateStr, 'YYYY-MM-DD') : moment()
   if (!targetDate.isValid()) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Invalid date format, expected YYYY-MM-DD')
   }
 
-  const formattedDate = targetDate.format('YYYY-MM-DD')
+  let formattedDate = targetDate.format('YYYY-MM-DD')
   let artistUserId = artistId
   const artistProfile = await ArtistProfile.findOne({
     $or: [
@@ -679,6 +690,16 @@ const getArtistAvailableSlotsForDate = async (
   })
   if (artistProfile) {
     artistUserId = artistProfile.user.toString()
+  }
+
+  // Slots are built in the artist's zone and shown in the zone of the place of service.
+  const artistTimezone = await getArtistTimezone(artistUserId)
+  const timezone = addressId
+    ? await getServiceTimezone({ artistId: artistUserId, visitType: 'home_visit', addressId })
+    : artistTimezone
+  if (!dateStr) {
+    formattedDate = moment().tz(artistTimezone).format('YYYY-MM-DD')
+    targetDate = moment(formattedDate, 'YYYY-MM-DD')
   }
 
   if (artistProfile?.isPenaltyRequired) {
@@ -771,7 +792,11 @@ const getArtistAvailableSlotsForDate = async (
 
   const existingBookings = await Booking.find({
     artist: artistUserId,
-    bookingDate: { $gte: startOfDay, $lte: endOfDay },
+    ...HOLDS_SLOT_FILTER,
+    bookingDate: {
+      $gte: moment(startOfDay).subtract(1, 'day').toDate(),
+      $lte: moment(endOfDay).add(1, 'day').toDate(),
+    },
     status: {
       $nin: [
         BOOKING_STATUS.CANCELLED,
@@ -779,22 +804,27 @@ const getArtistAvailableSlotsForDate = async (
       ],
     },
   })
-    .select('startTime endTime status')
+    .select('bookingDate startTime endTime status timezone')
     .lean()
+    .then((found) =>
+      toArtistClock(found, artistTimezone).filter(
+        (bk) => moment(bk.bookingDate).format('YYYY-MM-DD') === formattedDate
+      )
+    )
 
   const buffer = availability.bufferTime || 0
   const totalSlotDuration = serviceDurationMinutes + buffer
-  const workStart = moment(`${formattedDate} ${daySchedule.startTime}`, 'YYYY-MM-DD HH:mm')
-  const workEnd = moment(`${formattedDate} ${daySchedule.endTime}`, 'YYYY-MM-DD HH:mm')
+  const workStart = moment.tz(`${formattedDate} ${daySchedule.startTime}`, 'YYYY-MM-DD HH:mm', artistTimezone)
+  const workEnd = moment.tz(`${formattedDate} ${daySchedule.endTime}`, 'YYYY-MM-DD HH:mm', artistTimezone)
 
   const breakRanges = (daySchedule.breakTimes || []).map((b) => ({
-    start: moment(`${formattedDate} ${b.startTime}`, 'YYYY-MM-DD HH:mm'),
-    end: moment(`${formattedDate} ${b.endTime}`, 'YYYY-MM-DD HH:mm'),
+    start: moment.tz(`${formattedDate} ${b.startTime}`, 'YYYY-MM-DD HH:mm', artistTimezone),
+    end: moment.tz(`${formattedDate} ${b.endTime}`, 'YYYY-MM-DD HH:mm', artistTimezone),
   }))
 
   const bookingRanges = existingBookings.map((bk) => ({
-    start: moment(`${formattedDate} ${bk.startTime}`, 'YYYY-MM-DD HH:mm'),
-    end: moment(`${formattedDate} ${bk.endTime}`, 'YYYY-MM-DD HH:mm').add(buffer, 'minutes'),
+    start: moment.tz(`${formattedDate} ${bk.startTime}`, 'YYYY-MM-DD HH:mm', artistTimezone),
+    end: moment.tz(`${formattedDate} ${bk.endTime}`, 'YYYY-MM-DD HH:mm', artistTimezone).add(buffer, 'minutes'),
   }))
 
   const minNoticeHours = availability.minNotice || 0
@@ -817,8 +847,8 @@ const getArtistAvailableSlotsForDate = async (
       .isSameOrBefore(workEnd)
   ) {
     const currentSlotEnd = currentSlotStart.clone().add(serviceDurationMinutes, 'minutes')
-    const slotStartTimeStr = currentSlotStart.format('HH:mm')
-    const slotEndTimeStr = currentSlotEnd.format('HH:mm')
+    const slotStartTimeStr = currentSlotStart.clone().tz(timezone).format('HH:mm')
+    const slotEndTimeStr = currentSlotEnd.clone().tz(timezone).format('HH:mm')
 
     let isSlotAvailable = true
     let conflictReason = ''
@@ -873,6 +903,7 @@ const getArtistAvailableSlotsForDate = async (
   return {
     artistId: artistUserId,
     date: formattedDate,
+    timezone,
     isWorkingDay: true,
     workingHours: {
       startTime: daySchedule.startTime,

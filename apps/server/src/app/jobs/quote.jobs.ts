@@ -13,6 +13,7 @@ import {
   PAYMENT_STATUS,
   PAYMENT_TRANSACTION_TYPE,
   QUOTE_STATUS,
+  getBookingTimes,
 } from '@repo/db'
 import configs from '@app/configs'
 import { logger } from '@app/libs/logger'
@@ -38,11 +39,21 @@ export const processExpiredQuotes = async () => {
       $or: [
         { 'quote.status': QUOTE_STATUS.REQUESTED, 'quote.respondBy': { $lte: now } },
         { 'quote.status': QUOTE_STATUS.QUOTED, 'quote.validUntil': { $lte: now } },
-        { bookingDate: { $lte: toStoredDate(moment().format('YYYY-MM-DD')) } },
+        { bookingDate: { $lte: toStoredDate(moment().add(1, 'day').format('YYYY-MM-DD')) } },
       ],
     })
 
     for (const booking of candidates) {
+      // The date query is deliberately wide; decide "event day reached" in the booking's zone.
+      const times = getBookingTimes(booking)
+      const eventDayReached =
+        !!times && moment().tz(times.timezone).format('YYYY-MM-DD') >= times.bookingDateLocal
+      const deadline =
+        booking.quote?.status === QUOTE_STATUS.REQUESTED
+          ? booking.quote?.respondBy
+          : booking.quote?.validUntil
+      if (!eventDayReached && !(deadline && deadline <= now)) continue
+
       const isAwaitingArtist = booking.quote?.status === QUOTE_STATUS.REQUESTED
       const reason = isAwaitingArtist
         ? 'Quote expired: the professional did not send a price in time'

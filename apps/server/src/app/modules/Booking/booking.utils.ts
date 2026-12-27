@@ -1,3 +1,4 @@
+import { bookingStart } from '@app/libs/timezone'
 import moment from 'moment-timezone'
 import { DISCOUNT_STATUS, DISCOUNT_TYPES, type IPromoCodeDoc } from '@repo/db'
 
@@ -528,10 +529,7 @@ export const resolveCancellationNoticeTexts = (
 
   // Accepted quote bookings have their own money rules (7-day late window)
   if (booking.source === 'quote' && isInitialPaid) {
-    const start = moment(
-      `${moment(booking.bookingDate).format('YYYY-MM-DD')} ${booking.startTime}`,
-      'YYYY-MM-DD HH:mm'
-    )
+    const start = bookingStart(booking)
     const hours = start.diff(moment(), 'hours', true)
     const base = {
       isLate: isQuoteLate(hours),
@@ -564,11 +562,7 @@ export const resolveCancellationNoticeTexts = (
   }
 
   // Calculate hours until appointment
-  const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-  const appointmentDateTime = moment(
-    `${appointmentDateStr} ${booking.startTime}`,
-    'YYYY-MM-DD HH:mm'
-  )
+  const appointmentDateTime = bookingStart(booking)
   const hoursUntilAppointment = appointmentDateTime.diff(moment(), 'hours', true)
 
   // 2. Customer side cancellation notice

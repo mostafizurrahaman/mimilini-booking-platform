@@ -50,15 +50,13 @@ import {
 } from '../Booking/booking.utils'
 import { finaliseQuoteBalance, releaseQuoteAdvance, withQuoteLock } from '../../jobs/quote.jobs'
 
+import { bookingStart } from '@app/libs/timezone'
+
 const CANCELLABLE = [BOOKING_STATUS.CONFIRMED, BOOKING_STATUS.RESCHEDULED]
 
 const idOf = (v: any): string => String(v?._id || v)
 
-const appointmentOf = (booking: any) =>
-  moment(
-    `${moment(booking.bookingDate).format('YYYY-MM-DD')} ${booking.startTime}`,
-    'YYYY-MM-DD HH:mm'
-  )
+const appointmentOf = (booking: any) => bookingStart(booking)
 
 const notify = async (payload: any) => {
   try {

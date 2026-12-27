@@ -20,6 +20,9 @@ import { AppError, getUserFromRequest } from '@repo/shared'
 import { logger } from '@app/libs/logger'
 import type { PipelineStage } from 'mongoose'
 import moment from 'moment-timezone'
+import { HOLDS_SLOT_FILTER } from '@repo/db'
+import { getArtistTimezone } from '@app/libs/timezone'
+import { toArtistClock } from '@app/libs/booking-overlap'
 import { availabilityServices } from '../Availability/availability.services'
 import { calculateDistanceKm } from '../Booking/booking.utils'
 import { notificationServices } from '../Notification/notification.services'
@@ -1809,6 +1812,7 @@ const computeDaySlots = (options: {
   minNoticeHours: number
   maxBookingPerDay?: number | null | undefined
   onlyCheckHasSlots?: boolean | undefined
+  timezone: string
 }) => {
   const {
     dateStr,
@@ -1821,6 +1825,7 @@ const computeDaySlots = (options: {
     minNoticeHours,
     maxBookingPerDay,
     onlyCheckHasSlots = false,
+    timezone,
   } = options
 
   if (
@@ -1840,17 +1845,17 @@ const computeDaySlots = (options: {
   }
 
   const totalSlotDuration = serviceDurationMinutes + bufferTime
-  const workStart = moment(`${dateStr} ${daySchedule.startTime}`, 'YYYY-MM-DD HH:mm')
-  const workEnd = moment(`${dateStr} ${daySchedule.endTime}`, 'YYYY-MM-DD HH:mm')
+  const workStart = moment.tz(`${dateStr} ${daySchedule.startTime}`, 'YYYY-MM-DD HH:mm', timezone)
+  const workEnd = moment.tz(`${dateStr} ${daySchedule.endTime}`, 'YYYY-MM-DD HH:mm', timezone)
 
   const breakRanges = (daySchedule.breakTimes || []).map((b: any) => ({
-    start: moment(`${dateStr} ${b.startTime}`, 'YYYY-MM-DD HH:mm'),
-    end: moment(`${dateStr} ${b.endTime}`, 'YYYY-MM-DD HH:mm'),
+    start: moment.tz(`${dateStr} ${b.startTime}`, 'YYYY-MM-DD HH:mm', timezone),
+    end: moment.tz(`${dateStr} ${b.endTime}`, 'YYYY-MM-DD HH:mm', timezone),
   }))
 
   const bookingRanges = bookingsForDay.map((bk) => ({
-    start: moment(`${dateStr} ${bk.startTime}`, 'YYYY-MM-DD HH:mm'),
-    end: moment(`${dateStr} ${bk.endTime}`, 'YYYY-MM-DD HH:mm').add(bufferTime, 'minutes'),
+    start: moment.tz(`${dateStr} ${bk.startTime}`, 'YYYY-MM-DD HH:mm', timezone),
+    end: moment.tz(`${dateStr} ${bk.endTime}`, 'YYYY-MM-DD HH:mm', timezone).add(bufferTime, 'minutes'),
   }))
 
   const now = moment()
@@ -1947,12 +1952,14 @@ const getArtistDetails = async (
     )
   }
 
+  const artistTimezone = await getArtistTimezone(artistUserId)
+
   // 3. Prepare dates for 7-day strip
   const queryDateStr = query.date
   const baseDate =
     queryDateStr && moment(queryDateStr, 'YYYY-MM-DD').isValid()
       ? moment(queryDateStr, 'YYYY-MM-DD')
-      : moment()
+      : moment(moment().tz(artistTimezone).format('YYYY-MM-DD'), 'YYYY-MM-DD')
 
   const dateStrings: string[] = []
   for (let i = 0; i < 7; i++) {
@@ -2002,12 +2009,16 @@ const getArtistDetails = async (
     }).lean(),
     Booking.find({
       artist: artistUserId,
-      bookingDate: { $gte: startDateRange, $lte: endDateRange },
+      ...HOLDS_SLOT_FILTER,
+      bookingDate: {
+        $gte: moment(startDateRange).subtract(1, 'day').toDate(),
+        $lte: moment(endDateRange).add(1, 'day').toDate(),
+      },
       status: {
         $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED],
       },
     })
-      .select('bookingDate startTime endTime status')
+      .select('bookingDate startTime endTime status timezone')
       .lean(),
     currentUserId && mongoose.isValidObjectId(currentUserId)
       ? FavoriteArtist.exists({
@@ -2099,7 +2110,7 @@ const getArtistDetails = async (
   // Pre-index blocked dates and bookings in memory
   const blockedDateSet = new Set(blockedDates.map((b) => b.date))
   const bookingsByDate: Record<string, Array<{ startTime: string; endTime: string }>> = {}
-  for (const bkg of rangeBookings) {
+  for (const bkg of toArtistClock(rangeBookings, artistTimezone)) {
     const dStr = moment(bkg.bookingDate).format('YYYY-MM-DD')
     if (!bookingsByDate[dStr]) bookingsByDate[dStr] = []
     bookingsByDate[dStr].push(bkg)
@@ -2135,7 +2146,7 @@ const getArtistDetails = async (
   for (let i = 0; i < 7; i++) {
     const current = baseDate.clone().add(i, 'days')
     const dateStr = dateStrings[i]!
-    const isToday = current.isSame(moment(), 'day')
+    const isToday = dateStr === moment().tz(artistTimezone).format('YYYY-MM-DD')
     const dayName = dayNameMapping[current.day()] || 'monday'
     const daySchedule = weeklySchedule?.[dayName]
 
@@ -2150,6 +2161,7 @@ const getArtistDetails = async (
       minNoticeHours: availability?.minNotice || 0,
       maxBookingPerDay: availability?.maxBookingPerDay,
       onlyCheckHasSlots: true,
+      timezone: artistTimezone,
     })
 
     const hasSlots = daySlotsInfo.availableSlotsCount > 0
@@ -2182,6 +2194,7 @@ const getArtistDetails = async (
     minNoticeHours: availability?.minNotice || 0,
     maxBookingPerDay: availability?.maxBookingPerDay,
     onlyCheckHasSlots: false,
+    timezone: artistTimezone,
   })
 
   const isWorkingDay = selectedDaySlotsResult.isWorkingDay

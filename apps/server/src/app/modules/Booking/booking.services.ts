@@ -1,4 +1,11 @@
-import { toStoredDate } from '@app/libs/timezone'
+import {
+  bookingStart,
+  getArtistTimezone,
+  getServiceTimezone,
+  toStoredDate,
+} from '@app/libs/timezone'
+import { countArtistBookingsOn, findArtistOverlap } from '@app/libs/booking-overlap'
+import { getBookingTimes, parseInZone, HOLDS_SLOT_FILTER, BUSINESS_TIMEZONE } from '@repo/db'
 import { notificationServices } from '../Notification/notification.services'
 import { emitBookingStatusUpdate } from '../Chat/chat.socket'
 import { sendBookingConfirmationEmail, sendProfessionalSummaryEmail } from './booking.emails'
@@ -586,13 +593,14 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
     (acc, s) => acc + (s.durationMinutes || 60) * guestCount,
     0
   )
-  const startMoment = moment(`${input.bookingDate} ${input.startTime.trim()}`, [
-    'YYYY-MM-DD HH:mm',
-    'YYYY-MM-DD hh:mm A',
-    'YYYY-MM-DD h:mm A',
-    'YYYY-MM-DD hh:mma',
-    'YYYY-MM-DD h:mma',
-  ])
+  // The requested time is wall-clock time at the place of service.
+  const timezone = await getServiceTimezone({
+    artistId: input.artist,
+    visitType: input.visitType,
+    addressId: input.address,
+  })
+  const artistTimezone = await getArtistTimezone(input.artist)
+  const startMoment = parseInZone(input.bookingDate, input.startTime, timezone)
   if (!startMoment.isValid() || startMoment.isBefore(moment())) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Booking date and time must be in the future')
   }
@@ -601,10 +609,11 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
   const endTime = endMoment.format('HH:mm')
   const appointmentDate = toStoredDate(startMoment.format('YYYY-MM-DD'))
 
-  // 1b. Reject if the artist has blocked this date
+  // 1b. Reject if the artist has blocked this date (blocked dates are in the artist's zone)
+  const artistDate = startMoment.clone().tz(artistTimezone).format('YYYY-MM-DD')
   await assertDateNotBlockedByArtist(
     input.artist,
-    startMoment.format('YYYY-MM-DD'),
+    artistDate,
     'This professional is unavailable on the selected date.'
   )
 
@@ -620,12 +629,10 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
     }
 
     if (availability.maxBookingPerDay) {
-      const dailyCount = await Booking.countDocuments({
-        artist: input.artist,
-        bookingDate: appointmentDate,
-        status: {
-          $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED],
-        },
+      const dailyCount = await countArtistBookingsOn({
+        artistId: input.artist,
+        dateStr: artistDate,
+        artistTimezone,
       })
       if (dailyCount >= availability.maxBookingPerDay) {
         throw new AppError(
@@ -649,18 +656,10 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
   const isQuickBooking = wantsQuickBooking && artistAllowsQuickBooking
 
   // 3. Check for double booking conflicts on the artist schedule
-  const existingConflict = await Booking.findOne({
-    artist: input.artist,
-    bookingDate: appointmentDate,
-    status: {
-      $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED],
-    },
-    $or: [
-      {
-        startTime: { $lt: endTime },
-        endTime: { $gt: normalizedStartTime },
-      },
-    ],
+  const existingConflict = await findArtistOverlap({
+    artistId: input.artist,
+    start: startMoment,
+    end: endMoment,
   })
 
   if (existingConflict) {
@@ -944,6 +943,7 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
     address: input.address,
     serviceLocationSnapshot: serviceLocationSnapshot || undefined,
     bookingDate: appointmentDate,
+    timezone,
     startTime: normalizedStartTime,
     endTime,
     durationMinutes: duration,
@@ -1300,11 +1300,7 @@ const customerCancelBooking = async (
     }
   }
 
-  const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-  const appointmentDateTime = moment(
-    `${appointmentDateStr} ${booking.startTime}`,
-    'YYYY-MM-DD HH:mm'
-  )
+  const appointmentDateTime = bookingStart(booking)
   const hoursUntilAppointment = appointmentDateTime.diff(moment(), 'hours', true)
 
   // Release promo code if applied and deposit was captured
@@ -1783,11 +1779,7 @@ const artistCancelBooking = async (
     }
   }
 
-  const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-  const appointmentDateTime = moment(
-    `${appointmentDateStr} ${booking.startTime}`,
-    'YYYY-MM-DD HH:mm'
-  )
+  const appointmentDateTime = bookingStart(booking)
   const hoursUntilAppointment = appointmentDateTime.diff(moment(), 'hours', true)
 
   // Release promo code if applied and deposit was captured
@@ -1919,6 +1911,9 @@ const artistCancelBooking = async (
   // Auto-block the appointment date for the artist so the day's slots become unavailable
   if (booking.cancelledByRole === 'artist') {
     const artistUserIdForBlock = (booking.artist as any)?._id || booking.artist
+    const appointmentDateStr = bookingStart(booking)
+      .tz(await getArtistTimezone(artistUserIdForBlock))
+      .format('YYYY-MM-DD')
     await ArtistBlockedDate.findOneAndUpdate(
       { user: artistUserIdForBlock, date: appointmentDateStr },
       {
@@ -2303,6 +2298,7 @@ const getMyBookings = async (
     const cancellationNotices = resolveCancellationNoticeTexts(b, platformSettings)
     return {
       ...b,
+      ...getBookingTimes(b),
       finalDisplayedPdfUrl: pdfInfo.finalDisplayedPdfUrl,
       finalDisplayedPdfType: pdfInfo.pdfType,
       finalDisplayedPdfLabel: pdfInfo.label,
@@ -4061,12 +4057,7 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
     }
 
     // 1. Edge Case: Validate that scheduled appointment time is in the future
-    const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-    const appointmentDateTime = moment.tz(
-      `${appointmentDateStr} ${booking.startTime}`,
-      'YYYY-MM-DD HH:mm',
-      'Australia/Sydney'
-    )
+    const appointmentDateTime = bookingStart(booking)
     const nowSydney = moment.tz('Australia/Sydney')
     if (appointmentDateTime.isSameOrBefore(nowSydney)) {
       throw new AppError(
@@ -4100,20 +4091,12 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
     }
 
     // Edge Case: Schedule conflict & blocked dates check before accepting
-    const appointmentDate = toStoredDate(moment(booking.bookingDate).format('YYYY-MM-DD'))
-    const conflict = await Booking.findOne({
-      _id: { $ne: booking._id },
-      artist: booking.artist,
-      bookingDate: appointmentDate,
-      status: {
-        $in: [
-          BOOKING_STATUS.ACCEPTED,
-          BOOKING_STATUS.CONFIRMED,
-          BOOKING_STATUS.RESCHEDULED,
-        ],
-      },
-      startTime: { $lt: booking.endTime },
-      endTime: { $gt: booking.startTime },
+    const conflict = await findArtistOverlap({
+      artistId: booking.artist,
+      start: bookingStart(booking),
+      end: bookingStart(booking).add(booking.durationMinutes, 'minutes'),
+      excludeId: booking._id,
+      statuses: [BOOKING_STATUS.ACCEPTED, BOOKING_STATUS.CONFIRMED, BOOKING_STATUS.RESCHEDULED],
     })
     if (conflict) {
       throw new AppError(
@@ -4124,7 +4107,9 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
 
     await assertDateNotBlockedByArtist(
       booking.artist,
-      appointmentDateStr,
+      bookingStart(booking)
+        .tz(await getArtistTimezone(booking.artist))
+        .format('YYYY-MM-DD'),
       'This time slot conflicts with your blocked schedule'
     )
 
@@ -4511,16 +4496,12 @@ const completeBooking = async (
   // Appointment date & time validation: Service cannot be completed before scheduled commencement
   if (booking.bookingDate && booking.startTime) {
     const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-    const appointmentDateTime = moment.tz(
-      `${appointmentDateStr} ${booking.startTime}`,
-      'YYYY-MM-DD HH:mm',
-      'Australia/Sydney'
-    )
+    const appointmentDateTime = bookingStart(booking)
     const nowSydney = moment.tz('Australia/Sydney')
     if (appointmentDateTime.isValid() && nowSydney.isBefore(appointmentDateTime)) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
-        `Cannot complete booking before scheduled appointment time (${appointmentDateStr} ${booking.startTime} Sydney time).`
+        `Cannot complete booking before scheduled appointment time (${appointmentDateStr} ${booking.startTime} ${appointmentDateTime.tz()?.split('/')[1]?.replace('_', ' ')} time).`
       )
     }
   }
@@ -4838,11 +4819,8 @@ const requestReschedule = async (
 
   assertNotRefundedOrFailedPayment(booking, 'reschedule booking')
 
-  const currentApptDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-  const currentApptDateTime = moment(
-    `${currentApptDateStr} ${booking.startTime}`,
-    'YYYY-MM-DD HH:mm'
-  )
+  const timezone = booking.timezone || BUSINESS_TIMEZONE
+  const currentApptDateTime = bookingStart(booking)
   if (moment().isAfter(currentApptDateTime)) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
@@ -4868,7 +4846,7 @@ const requestReschedule = async (
   }
 
   const requestedDateMoment = moment(payload.newDate, 'YYYY-MM-DD').startOf('day')
-  if (requestedDateMoment.isBefore(moment().startOf('day'))) {
+  if (payload.newDate < moment().tz(timezone).format('YYYY-MM-DD')) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Rescheduled date cannot be in the past')
   }
   const requestedDate = toStoredDate(payload.newDate)
@@ -4889,7 +4867,7 @@ const requestReschedule = async (
   const normalizedNewStartTime = startMoment.format('HH:mm')
   const newEndTime = startMoment.clone().add(booking.durationMinutes, 'minutes').format('HH:mm')
 
-  const newApptDateTime = moment(`${payload.newDate} ${normalizedNewStartTime}`, 'YYYY-MM-DD HH:mm')
+  const newApptDateTime = parseInZone(payload.newDate, normalizedNewStartTime, timezone)
   if (newApptDateTime.isBefore(moment())) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Rescheduled date and time cannot be in the past')
   }
@@ -4917,8 +4895,16 @@ const requestReschedule = async (
     }
   }
 
+  // The new time in the artist's own zone, for blocked dates and working hours.
+  const newApptEnd = newApptDateTime.clone().add(booking.durationMinutes, 'minutes')
+  const artistTimezone = await getArtistTimezone(booking.artist)
+  const artistStart = newApptDateTime.clone().tz(artistTimezone)
+  const artistDate = artistStart.format('YYYY-MM-DD')
+  const artistStartTime = artistStart.format('HH:mm')
+  const artistEndTime = newApptEnd.clone().tz(artistTimezone).format('HH:mm')
+
   // 3. Artist Blocked Date check
-  await assertDateNotBlockedByArtist(booking.artist, payload.newDate)
+  await assertDateNotBlockedByArtist(booking.artist, artistDate)
 
   // 4. Artist Weekly Working Hours, Breaks, Vacation & Limit checks
   const availability = await Availability.findOne({ user: booking.artist })
@@ -4931,7 +4917,7 @@ const requestReschedule = async (
     ) {
       const vStart = moment(availability.vacationStartDate).format('YYYY-MM-DD')
       const vEnd = moment(availability.vacationEndDate).format('YYYY-MM-DD')
-      if (payload.newDate >= vStart && payload.newDate <= vEnd) {
+      if (artistDate >= vStart && artistDate <= vEnd) {
         throw new AppError(
           httpStatus.CONFLICT,
           availability.vacationMessage || 'The professional is currently on vacation during this date.'
@@ -4949,7 +4935,7 @@ const requestReschedule = async (
       5: 'friday',
       6: 'saturday',
     }
-    const dayName = dayNameMapping[requestedDateMoment.day()] as keyof typeof availability.weeklySchedule
+    const dayName = dayNameMapping[artistStart.day()] as keyof typeof availability.weeklySchedule
     const daySchedule = availability.weeklySchedule?.[dayName]
 
     if (!daySchedule || !daySchedule.isWorkingDay || !daySchedule.startTime || !daySchedule.endTime) {
@@ -4960,7 +4946,7 @@ const requestReschedule = async (
     }
 
     // Working hours bounds check
-    if (normalizedNewStartTime < daySchedule.startTime || newEndTime > daySchedule.endTime) {
+    if (artistStartTime < daySchedule.startTime || artistEndTime > daySchedule.endTime) {
       throw new AppError(
         httpStatus.CONFLICT,
         `Requested slot is outside the professional's working hours (${daySchedule.startTime} - ${daySchedule.endTime}).`
@@ -4971,7 +4957,7 @@ const requestReschedule = async (
     if (daySchedule.breakTimes && daySchedule.breakTimes.length > 0) {
       for (const b of daySchedule.breakTimes) {
         if (b.startTime && b.endTime) {
-          if (b.startTime < newEndTime && b.endTime > normalizedNewStartTime) {
+          if (b.startTime < artistEndTime && b.endTime > artistStartTime) {
             throw new AppError(
               httpStatus.CONFLICT,
               `Requested slot overlaps with the professional's scheduled break (${b.startTime} - ${b.endTime}).`
@@ -4983,18 +4969,11 @@ const requestReschedule = async (
 
     // Daily maximum booking limit check
     if (availability.maxBookingPerDay) {
-      const dailyCount = await Booking.countDocuments({
-        _id: { $ne: booking._id },
-        artist: booking.artist,
-        bookingDate: requestedDate,
-        status: {
-          $in: [
-            BOOKING_STATUS.REQUESTED,
-            BOOKING_STATUS.ACCEPTED,
-            BOOKING_STATUS.CONFIRMED,
-            BOOKING_STATUS.RESCHEDULED,
-          ],
-        },
+      const dailyCount = await countArtistBookingsOn({
+        artistId: booking.artist,
+        dateStr: artistDate,
+        artistTimezone,
+        excludeId: booking._id,
       })
       if (dailyCount >= availability.maxBookingPerDay) {
         throw new AppError(
@@ -5006,20 +4985,11 @@ const requestReschedule = async (
   }
 
   // 5. Conflicting booking check (any active booking on the artist's schedule)
-  const conflict = await Booking.findOne({
-    _id: { $ne: booking._id },
-    artist: booking.artist,
-    bookingDate: requestedDate,
-    status: {
-      $in: [
-        BOOKING_STATUS.REQUESTED,
-        BOOKING_STATUS.ACCEPTED,
-        BOOKING_STATUS.CONFIRMED,
-        BOOKING_STATUS.RESCHEDULED,
-      ],
-    },
-    startTime: { $lt: newEndTime },
-    endTime: { $gt: normalizedNewStartTime },
+  const conflict = await findArtistOverlap({
+    artistId: booking.artist,
+    start: newApptDateTime,
+    end: newApptEnd,
+    excludeId: booking._id,
   })
 
   if (conflict) {
@@ -5030,14 +5000,25 @@ const requestReschedule = async (
   }
 
   // 6. Conflicting pending reschedule request on another booking
-  const pendingRescheduleConflict = await Booking.findOne({
+  const pendingReschedules = await Booking.find({
     _id: { $ne: booking._id },
     artist: booking.artist,
     status: { $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED] },
     'rescheduleRequest.status': 'pending',
-    'rescheduleRequest.newDate': requestedDate,
-    'rescheduleRequest.newStartTime': { $lt: newEndTime },
-    'rescheduleRequest.newEndTime': { $gt: normalizedNewStartTime },
+    'rescheduleRequest.newDate': {
+      $gte: moment(requestedDate).subtract(1, 'day').toDate(),
+      $lte: moment(requestedDate).add(1, 'day').toDate(),
+    },
+  })
+  const pendingRescheduleConflict = pendingReschedules.some((other) => {
+    const request = other.rescheduleRequest!
+    const start = parseInZone(
+      moment(request.newDate).format('YYYY-MM-DD'),
+      request.newStartTime,
+      other.timezone || BUSINESS_TIMEZONE
+    )
+    const end = start.clone().add(other.durationMinutes, 'minutes')
+    return start.isBefore(newApptEnd) && end.isAfter(newApptDateTime)
   })
 
   if (pendingRescheduleConflict) {
@@ -5131,12 +5112,7 @@ const respondReschedule = async (
     ? moment().diff(moment(requestCreatedAt), 'hours', true) >= 24
     : false
 
-  const apptDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-  const apptDateTime = moment.tz(
-    `${apptDateStr} ${booking.startTime}`,
-    'YYYY-MM-DD HH:mm',
-    'Australia/Sydney'
-  )
+  const apptDateTime = bookingStart(booking)
   const hoursUntilAppt = apptDateTime.diff(nowSydney, 'hours', true)
   const isWithin2Hours = hoursUntilAppt <= 2
 
@@ -5180,20 +5156,16 @@ const respondReschedule = async (
 
   if (payload.action === 'accept') {
     // Re-verify slot availability to prevent race conditions or intervening bookings
-    const conflict = await Booking.findOne({
-      _id: { $ne: booking._id },
-      artist: booking.artist,
-      bookingDate: booking.rescheduleRequest.newDate,
-      status: {
-        $in: [
-          BOOKING_STATUS.REQUESTED,
-          BOOKING_STATUS.ACCEPTED,
-          BOOKING_STATUS.CONFIRMED,
-          BOOKING_STATUS.RESCHEDULED,
-        ],
-      },
-      startTime: { $lt: booking.rescheduleRequest.newEndTime },
-      endTime: { $gt: booking.rescheduleRequest.newStartTime },
+    const newStart = parseInZone(
+      moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD'),
+      booking.rescheduleRequest.newStartTime,
+      booking.timezone || BUSINESS_TIMEZONE
+    )
+    const conflict = await findArtistOverlap({
+      artistId: booking.artist,
+      start: newStart,
+      end: newStart.clone().add(booking.durationMinutes, 'minutes'),
+      excludeId: booking._id,
     })
 
     if (conflict) {
@@ -5205,7 +5177,7 @@ const respondReschedule = async (
 
     await assertDateNotBlockedByArtist(
       booking.artist,
-      moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD'),
+      newStart.clone().tz(await getArtistTimezone(booking.artist)).format('YYYY-MM-DD'),
       'Cannot accept reschedule: This time slot conflicts with the professional blocked schedule.'
     )
 
@@ -5217,13 +5189,7 @@ const respondReschedule = async (
     booking.rescheduleRequest.respondedAt = new Date()
 
     // Recalculate 80% balance due date: 24 hours prior to rescheduled appointment
-    const [startHour = '0', startMinute = '0'] = booking.startTime.split(':')
-    const newAppointmentMoment = moment(booking.bookingDate).set({
-      hour: parseInt(startHour, 10),
-      minute: parseInt(startMinute, 10),
-      second: 0,
-      millisecond: 0,
-    })
+    const newAppointmentMoment = bookingStart(booking)
     booking.balancePayment.dueDate = newAppointmentMoment
       .clone()
       .subtract(booking.source === 'quote' ? QUOTE_BALANCE_DAYS_BEFORE * 24 : 24, 'hours')
@@ -5400,11 +5366,7 @@ const reportCustomerNoShow = async (
     )
   }
 
-  const appointmentDateStr = moment(booking.bookingDate).format('YYYY-MM-DD')
-  const appointmentDateTime = moment(
-    `${appointmentDateStr} ${booking.startTime}`,
-    'YYYY-MM-DD HH:mm'
-  )
+  const appointmentDateTime = bookingStart(booking)
   if (moment().isBefore(appointmentDateTime.clone().add(15, 'minutes'))) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
@@ -6380,6 +6342,7 @@ const getAllBookingsAdmin = async (query: {
         b.service?.category?.name ||
         (Array.isArray(b.services) && b.services[0]?.category?.name) ||
         'General',
+      ...getBookingTimes(b),
       bookingDate: b.bookingDate,
       startTime: b.startTime,
       endTime: b.endTime,
@@ -6491,6 +6454,7 @@ const getRecentBookingsAdmin = async (queryLimit = 6) => {
       amount: b.totalBookingPrice,
       status: b.status,
       paymentStatus,
+      ...getBookingTimes(b),
       bookingDate: b.bookingDate,
       startTime: b.startTime,
       date: b.bookingDate
@@ -6586,6 +6550,7 @@ const getBookingDetailsAdmin = async (bookingId: string) => {
       bookingNumber: booking.bookingNumber,
       status: booking.status,
       visitType: booking.visitType,
+      ...getBookingTimes(booking),
       bookingDate: booking.bookingDate,
       startTime: booking.startTime,
       endTime: booking.endTime,

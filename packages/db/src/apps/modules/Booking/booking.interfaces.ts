@@ -98,6 +98,7 @@ export interface IBooking {
 
   // Quote bookings (source = 'quote'). Normal bookings leave these empty.
   source?: TBookingSource | null | undefined
+  timezone?: string | null | undefined
   quote?: IQuoteDetails | null | undefined
   advancePayment?: IAdvancePayment | null | undefined
   advanceConsent?: IAdvanceConsent | null | undefined
