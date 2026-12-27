@@ -13,6 +13,7 @@ import {
   BOOKING_STATUS,
   BookingHistory,
   Category,
+  PaymentMethod,
   PaymentTransaction,
   PAYMENT_STATUS,
   PlatformSettings,
@@ -268,25 +269,8 @@ const getAdminRefunds = async (query: {
           ],
         },
       },
-      {
-        $group: {
-          _id: null,
-          total: {
-            $sum: {
-              $add: [
-                { $ifNull: ['$platformCreditIssued', 0] },
-                {
-                  $cond: [
-                    { $eq: ['$initialPayment.status', 'refunded'] },
-                    { $ifNull: ['$initialPayment.amount', 0] },
-                    0,
-                  ],
-                },
-              ],
-            },
-          },
-        },
-      },
+      // Only money actually given back (wallet credit)
+      { $group: { _id: null, total: { $sum: { $ifNull: ['$platformCreditIssued', 0] } } } },
     ]),
     Booking.countDocuments({
       status: BOOKING_STATUS.CANCELLED,
@@ -306,12 +290,20 @@ const getAdminRefunds = async (query: {
     ],
   }
 
-  if (query.status && query.status !== 'all') {
-    if (query.status === 'approved') {
-      filterCond['initialPayment.status'] = 'refunded'
-    } else if (query.status === 'pending') {
-      filterCond['initialPayment.status'] = 'pending'
+  if (query.status === 'approved') {
+    filterCond.platformCreditIssued = { $gt: 0 }
+  } else if (query.status === 'pending') {
+    filterCond['initialPayment.status'] = 'pending'
+  } else if (query.status === 'rejected') {
+    filterCond._id = {
+      $in: await BookingHistory.distinct('booking', {
+        milestone: 'admin_refund_action',
+        title: 'Refund Rejected by Admin',
+      }),
     }
+  } else if (query.status === 'processing') {
+    // Wallet refunds are instant, so nothing is ever in processing
+    filterCond._id = { $in: [] }
   }
 
   if (query.dateRange === 'last_7_days') {
@@ -327,9 +319,13 @@ const getAdminRefunds = async (query: {
 
   if (query.searchTerm && query.searchTerm.trim()) {
     const term = query.searchTerm.trim()
-    filterCond.$or = [
-      { bookingNumber: { $regex: term, $options: 'i' } },
-      { cancellationReason: { $regex: term, $options: 'i' } },
+    filterCond.$and = [
+      {
+        $or: [
+          { bookingNumber: { $regex: term, $options: 'i' } },
+          { cancellationReason: { $regex: term, $options: 'i' } },
+        ],
+      },
     ]
   }
 
@@ -355,7 +351,7 @@ const getAdminRefunds = async (query: {
             ? 'Approved'
             : 'Processing'
 
-    const refundAmount = b.platformCreditIssued || b.initialPayment?.amount || 0
+    const refundAmount = b.platformCreditIssued || 0
 
     return {
       refundId: `RF-${moment(b.cancelledAt || b.createdAt).format('YYYY')}-${String(idx + 1).padStart(3, '0')}`,
@@ -413,7 +409,10 @@ const getAdminRefundDetails = async (id: string) => {
     ? await Category.findById((booking.service as any).category).lean()
     : null
 
-  const refundAmount = booking.platformCreditIssued || booking.initialPayment?.amount || 0
+  const refundAmount = booking.platformCreditIssued || 0
+  const card = booking.stripePaymentMethodId
+    ? await PaymentMethod.findOne({ stripePaymentMethodId: booking.stripePaymentMethodId }).lean()
+    : null
   const isFullRefund = refundAmount >= (booking.totalBookingPrice || booking.servicePrice || 0)
 
   // Timeline from BookingHistory
@@ -431,17 +430,21 @@ const getAdminRefundDetails = async (id: string) => {
     refundId: `RF-${moment(booking.cancelledAt || booking.createdAt).format('YYYY')}-${String(booking.bookingNumber).slice(-3)}`,
     bookingId: booking._id,
     bookingNumber: booking.bookingNumber,
-    refundStatus: booking.status === BOOKING_STATUS.CANCELLED ? 'Paid' : 'Processing',
-    refundType: isFullRefund ? 'Full Refund' : 'Partial Refund',
+    refundStatus: refundAmount > 0 ? 'Paid' : 'No Refund',
+    refundType: refundAmount <= 0 ? 'No Refund' : isFullRefund ? 'Full Refund' : 'Partial Refund',
 
     customerInformation: {
-      name: (booking.customer as any)?.name || 'Sarah Mitchell',
+      name: (booking.customer as any)?.name || 'Client',
       email: (booking.customer as any)?.email || '',
       phoneNumber: (booking.customer as any)?.phone || 'N/A',
       bookingDate: booking.bookingDate
         ? moment(booking.bookingDate).format('MMMM D, YYYY')
         : moment(booking.createdAt).tz('Australia/Sydney').format('MMMM D, YYYY'),
-      paymentMethod: booking.stripePaymentMethodId ? 'Visa •••• 4242' : 'Platform Credit',
+      paymentMethod: card
+        ? `${card.cardBrand || 'Card'} •••• ${card.last4 || ''}`
+        : booking.stripePaymentMethodId
+          ? 'Card'
+          : 'Platform Credit',
       transactionId: booking.initialPayment?.stripePaymentIntentId || `txn_${booking.bookingNumber}`,
     },
 
@@ -458,14 +461,18 @@ const getAdminRefundDetails = async (id: string) => {
       advanceBookingAmount: booking.initialPayment?.amount || 0,
       travelFee: booking.travelFee || 0,
       finalRefundAmount: refundAmount,
-      paymentStatus: 'Paid',
+      paymentStatus:
+        booking.initialPayment?.status === 'captured' || booking.initialPayment?.status === 'refunded'
+          ? 'Paid'
+          : 'Not Paid',
     },
 
     cancellationDetails: {
       cancelledBy: booking.cancelledByRole || 'Client',
       cancellationDate: moment(booking.cancelledAt || booking.updatedAt).tz('Australia/Sydney').format('MMMM D, YYYY'),
       cancellationTime: moment(booking.cancelledAt || booking.updatedAt).tz('Australia/Sydney').format('h:mm A'),
-      refundPolicyApplied: '24-Hour Cancellation Policy',
+      refundPolicyApplied:
+        booking.source === 'quote' ? '7-Day Quote Cancellation Policy' : '24-Hour Cancellation Policy',
       reason: booking.cancellationReason || 'Requested by client',
     },
 
@@ -488,14 +495,14 @@ const processAdminRefundAction = async (
     throw new AppError(httpStatus.NOT_FOUND, 'Booking not found.')
   }
 
-  if (payload.action === 'approve') {
-    booking.initialPayment.status = 'refunded'
-    if (booking.balancePayment?.status === 'captured') {
-      booking.balancePayment.status = 'refunded'
-    }
+  // Refunds are paid to the wallet automatically when a booking is cancelled. This action
+  // only records the admin review; it must never mark money as returned.
+  if (
+    booking.status !== BOOKING_STATUS.CANCELLED &&
+    booking.status !== BOOKING_STATUS.DECLINED
+  ) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'Only a cancelled or declined booking can be reviewed.')
   }
-
-  await booking.save()
 
   await BookingHistory.create({
     booking: booking._id,
@@ -516,6 +523,16 @@ const processAdminRefundAction = async (
   }
 }
 
+const TRANSACTION_LABELS: Record<string, string> = {
+  INITIAL_20: 'Booking Deposit',
+  BALANCE_80: 'Balance Payment',
+  FULL_100: 'Booking Payment',
+  STRIPE_TRANSFER: 'Professional Payout',
+  CANCELLATION_FEE: 'Late Cancellation Share',
+  PENALTY: 'Penalty Payment',
+  REFUND: 'Refund',
+}
+
 /**
  * 3. Admin Financial Management (Figma Admin/9.png)
  */
@@ -532,6 +549,21 @@ const getAdminFinanceOverview = async (query: {
 
   const todayStart = moment().startOf('day').toDate()
   const monthStart = moment().startOf('month').toDate()
+
+  const prevMonthStart = moment().subtract(1, 'month').startOf('month').toDate()
+  const yesterdayStart = moment().subtract(1, 'day').startOf('day').toDate()
+  const completedTotal = async (createdAt?: Record<string, Date>) => {
+    const agg = await Booking.aggregate([
+      { $match: { status: BOOKING_STATUS.COMPLETED, ...(createdAt ? { createdAt } : {}) } },
+      { $group: { _id: null, total: { $sum: '$totalBookingPrice' } } },
+    ])
+    return agg[0]?.total || 0
+  }
+  const [priorTotal, prevMonthRevenue, yesterdayRevenue] = await Promise.all([
+    completedTotal({ $lt: moment().subtract(30, 'days').toDate() }),
+    completedTotal({ $gte: prevMonthStart, $lt: monthStart }),
+    completedTotal({ $gte: yesterdayStart, $lt: todayStart }),
+  ])
 
   // Top Cards
   const [totalGrossAgg, monthlyGrossAgg, todayGrossAgg] = await Promise.all([
@@ -591,10 +623,21 @@ const getAdminFinanceOverview = async (query: {
     filterCond.status = PAYMENT_STATUS.REFUNDED
   } else if (query.tab === 'failed') {
     filterCond.status = PAYMENT_STATUS.FAILED
+  } else if (query.tab === 'booking_payments') {
+    filterCond.type = { $in: ['INITIAL_20', 'BALANCE_80', 'FULL_100'] }
+    filterCond.transactionId = { $not: /-NO-SHOW-PAYOUT$/ }
+  } else if (query.tab === 'commissions') {
+    filterCond.marketplaceFee = { $gt: 0 }
+  } else if (query.tab === 'withdrawals') {
+    // Money sent to professionals
+    filterCond.$or = [
+      { type: { $in: ['STRIPE_TRANSFER', 'CANCELLATION_FEE'] }, status: { $ne: PAYMENT_STATUS.REFUNDED } },
+      { transactionId: /-NO-SHOW-PAYOUT$/ },
+    ]
   }
 
   if (query.searchTerm && query.searchTerm.trim()) {
-    filterCond.transactionId = { $regex: query.searchTerm.trim(), $options: 'i' }
+    filterCond.$and = [{ transactionId: { $regex: query.searchTerm.trim(), $options: 'i' } }]
   }
 
   const [transactions, totalTxns] = await Promise.all([
@@ -610,7 +653,7 @@ const getAdminFinanceOverview = async (query: {
 
   const reportRows = transactions.map((t) => ({
     transactionId: t.transactionId,
-    type: 'Booking Payment',
+    type: TRANSACTION_LABELS[t.type] || 'Booking Payment',
     customerArtist: `${(t.user as any)?.name || 'Client'} / ${(t.artist as any)?.name || 'Professional'}`,
     amount: t.amount,
     currency: t.currency || 'AUD',
@@ -622,15 +665,15 @@ const getAdminFinanceOverview = async (query: {
     metrics: {
       totalRevenue: {
         amount: totalRevenue,
-        growth: '+24.3%',
+        growth: calcPercentageChange(totalRevenue, priorTotal),
       },
       monthlyRevenue: {
         amount: monthlyRevenue,
-        growth: '+12.5%',
+        growth: calcPercentageChange(monthlyRevenue, prevMonthRevenue),
       },
       todayRevenue: {
         amount: todayRevenue,
-        growth: '+8.1%',
+        growth: calcPercentageChange(todayRevenue, yesterdayRevenue),
       },
     },
     revenueOverview: {
@@ -638,11 +681,12 @@ const getAdminFinanceOverview = async (query: {
       chart: chartData,
     },
     commissionSettings: {
-      platformCommissionPercentage: settings?.platformPercentage ?? 15,
-      homeVisitCommissionPercentage: 18,
-      salonVisitCommissionPercentage: 12,
-      minWithdrawal: 500,
-      maxWithdrawal: 100000,
+      // One commission rate for every visit type; there are no withdrawal limits
+      platformCommissionPercentage: settings?.platformPercentage ?? 20,
+      homeVisitCommissionPercentage: settings?.platformPercentage ?? 20,
+      salonVisitCommissionPercentage: settings?.platformPercentage ?? 20,
+      minWithdrawal: null,
+      maxWithdrawal: null,
     },
     paymentReports: {
       meta: {

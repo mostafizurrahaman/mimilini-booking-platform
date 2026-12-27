@@ -1,4 +1,4 @@
-import { ArtistProfile, Penalty, PENALTY_STATUS, NOTIFICATION_TYPE, type IUser } from '@repo/db'
+import { AuthStatus, User, ArtistProfile, Penalty, PENALTY_STATUS, NOTIFICATION_TYPE, type IUser } from '@repo/db'
 import { AppError } from '@repo/shared'
 import { logger } from '@app/libs/logger'
 import httpStatus from 'http-status'
@@ -211,6 +211,10 @@ const waivePenalty = async (adminUser: IUser, penaltyId: string, reason?: string
     await ArtistProfile.findOneAndUpdate(
       { user: penalty.artist },
       { $set: { isPenaltyRequired: false } }
+    )
+    await User.findOneAndUpdate(
+      { _id: penalty.artist, status: AuthStatus.SUSPENDED },
+      { $set: { status: AuthStatus.ACTIVE } }
     )
   }
 

@@ -83,6 +83,20 @@ const loadQuoteBooking = async (id: string) => {
   return booking
 }
 
+/** A professional who was penalised or suspended after quoting cannot take the booking. */
+const assertArtistCanTakeBookings = async (artistId: unknown) => {
+  const [profile, artist] = await Promise.all([
+    ArtistProfile.findOne({ user: artistId as any }),
+    User.findById(artistId as any),
+  ])
+  if (profile?.isPenaltyRequired || artist?.status !== AuthStatus.ACTIVE) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      'This professional is currently unavailable for new bookings.'
+    )
+  }
+}
+
 /** Schedule timeline the apps show on the quote screen. */
 const buildSchedule = (booking: any) => {
   const start = eventStart(booking)
@@ -534,6 +548,8 @@ const priceQuote = async (
     )
   }
 
+  await assertArtistCanTakeBookings(booking.artist)
+
   // Slot must STILL be free: a request never held it, so another quote may have taken it.
   await assertQuoteSlotAvailable({
     timezone: eventStart(booking).tz(),
@@ -689,6 +705,8 @@ const acceptQuote = async (
         'The event is less than 24 hours away, so this quote can no longer be accepted.'
       )
     }
+
+    await assertArtistCanTakeBookings(booking.artist)
 
     // Slot re-check: the schedule is validated AGAIN right before money moves.
     await assertQuoteSlotAvailable({
