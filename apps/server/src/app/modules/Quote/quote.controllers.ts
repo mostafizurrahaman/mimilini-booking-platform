@@ -11,6 +11,8 @@ const checkSlot = catchAsync(async (req, res) => {
     startTime: q.startTime as string,
     endTime: q.endTime as string,
     quoteId: q.quoteId,
+    visitType: q.visitType,
+    address: q.address,
   })
   sendResponse(res, {
     success: true,

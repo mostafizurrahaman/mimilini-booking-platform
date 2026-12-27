@@ -1,7 +1,8 @@
-import { toStoredDate } from '@app/libs/timezone'
+import { getArtistTimezone, toStoredDate } from '@app/libs/timezone'
+import { countArtistBookingsOn, findArtistOverlap } from '@app/libs/booking-overlap'
 import httpStatus from 'http-status'
 import moment from 'moment-timezone'
-import { ArtistBlockedDate, Availability, Booking, BOOKING_STATUS } from '@repo/db'
+import { ArtistBlockedDate, Availability, parseInZone } from '@repo/db'
 import { AppError } from '@repo/shared'
 
 export interface IQuoteSlotInput {
@@ -9,6 +10,8 @@ export interface IQuoteSlotInput {
   bookingDate: string // YYYY-MM-DD
   startTime: string // HH:mm
   endTime: string // HH:mm
+  /** Zone of the place of service; the times above are in it. Defaults to the artist's. */
+  timezone?: string | undefined
   /** The quote's own booking, so it never conflicts with itself on re-checks. */
   excludeBookingId?: string | { toString(): string } | undefined
   /** Skip the min-notice rule (used when the artist is the one acting). */
@@ -55,13 +58,15 @@ const fail = (reason: string, conflictingBookingNumber?: string): IQuoteSlotResu
  *  4. weekly working hours and break times
  *  5. minimum notice
  *  6. max bookings per day
- *  7. overlap with any other live booking (requested/accepted/confirmed/...)
+ *  7. overlap with any other live booking (quotes hold time only once priced)
  */
 export const checkQuoteSlot = async (input: IQuoteSlotInput): Promise<IQuoteSlotResult> => {
-  const { artistId, bookingDate, startTime, endTime } = input
+  const { artistId, bookingDate } = input
 
-  const start = moment(`${bookingDate} ${startTime}`, 'YYYY-MM-DD HH:mm', true)
-  const end = moment(`${bookingDate} ${endTime}`, 'YYYY-MM-DD HH:mm', true)
+  const artistTz = await getArtistTimezone(artistId)
+  const timezone = input.timezone || artistTz
+  const start = parseInZone(bookingDate, input.startTime, timezone)
+  const end = parseInZone(bookingDate, input.endTime, timezone)
   if (!start.isValid() || !end.isValid()) {
     return fail('Date or time is not valid.')
   }
@@ -72,7 +77,13 @@ export const checkQuoteSlot = async (input: IQuoteSlotInput): Promise<IQuoteSlot
     return fail('The requested time must be in the future.')
   }
 
-  const blocked = await ArtistBlockedDate.findOne({ user: artistId, date: bookingDate })
+  // Blocked dates and working hours are written in the artist's own zone.
+  const artistStart = start.clone().tz(artistTz)
+  const artistDate = artistStart.format('YYYY-MM-DD')
+  const startTime = artistStart.format('HH:mm')
+  const endTime = end.clone().tz(artistTz).format('HH:mm')
+
+  const blocked = await ArtistBlockedDate.findOne({ user: artistId, date: artistDate })
   if (blocked) {
     return fail(`The professional is unavailable on this date (${blocked.reason || 'blocked'}).`)
   }
@@ -82,7 +93,7 @@ export const checkQuoteSlot = async (input: IQuoteSlotInput): Promise<IQuoteSlot
     const tz = availability.timezone || 'Australia/Sydney'
 
     if (availability.isVacationEnabled && availability.vacationStartDate && availability.vacationEndDate) {
-      const day = moment.tz(bookingDate, 'YYYY-MM-DD', tz).startOf('day')
+      const day = moment.tz(artistDate, 'YYYY-MM-DD', tz).startOf('day')
       const vStart = moment.tz(availability.vacationStartDate, tz).startOf('day')
       const vEnd = moment.tz(availability.vacationEndDate, tz).endOf('day')
       if (day.isBetween(vStart, vEnd, undefined, '[]')) {
@@ -90,7 +101,7 @@ export const checkQuoteSlot = async (input: IQuoteSlotInput): Promise<IQuoteSlot
       }
     }
 
-    const dayKey = DAY_KEYS[start.day()] as string
+    const dayKey = DAY_KEYS[artistStart.day()] as string
     const workingDay = (availability.weeklySchedule as any)?.[dayKey]
     if (workingDay) {
       if (!workingDay.isWorkingDay) {
@@ -116,13 +127,12 @@ export const checkQuoteSlot = async (input: IQuoteSlotInput): Promise<IQuoteSlot
     }
 
     if (availability.maxBookingPerDay) {
-      const dailyFilter: Record<string, any> = {
-        artist: artistId,
-        bookingDate: toAppointmentDate(bookingDate),
-        status: { $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED] },
-      }
-      if (input.excludeBookingId) dailyFilter._id = { $ne: input.excludeBookingId }
-      const dailyCount = await Booking.countDocuments(dailyFilter)
+      const dailyCount = await countArtistBookingsOn({
+        artistId,
+        dateStr: artistDate,
+        artistTimezone: artistTz,
+        excludeId: input.excludeBookingId,
+      })
       if (dailyCount >= availability.maxBookingPerDay) {
         return fail(
           `The professional reached the daily booking limit (${availability.maxBookingPerDay}).`
@@ -132,15 +142,12 @@ export const checkQuoteSlot = async (input: IQuoteSlotInput): Promise<IQuoteSlot
   }
 
   // Same blocking rule as createBooking: anything not cancelled/declined holds the slot.
-  const conflictFilter: Record<string, any> = {
-    artist: artistId,
-    bookingDate: toAppointmentDate(bookingDate),
-    status: { $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED] },
-    startTime: { $lt: endTime },
-    endTime: { $gt: startTime },
-  }
-  if (input.excludeBookingId) conflictFilter._id = { $ne: input.excludeBookingId }
-  const conflict = await Booking.findOne(conflictFilter)
+  const conflict = await findArtistOverlap({
+    artistId,
+    start,
+    end,
+    excludeId: input.excludeBookingId,
+  })
   if (conflict) {
     return fail('The professional is already booked for this time slot.', conflict.bookingNumber)
   }

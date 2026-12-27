@@ -21,7 +21,9 @@ import {
   QUOTE_STATUS,
   User,
   type IUser,
+  parseInZone,
 } from '@repo/db'
+import { bookingStart, getServiceTimezone } from '@app/libs/timezone'
 import { AppError } from '@repo/shared'
 import { stripe } from '@app/libs/stripe'
 import { logger } from '@app/libs/logger'
@@ -60,8 +62,7 @@ const generateBookingNumber = (): string => {
 const dateStrOf = (booking: any) => moment(booking.bookingDate).format('YYYY-MM-DD')
 
 /** The exact moment the event starts, built the same way as the slot check. */
-const eventStart = (booking: any) =>
-  moment(`${dateStrOf(booking)} ${booking.startTime}`, 'YYYY-MM-DD HH:mm')
+const eventStart = (booking: any) => bookingStart(booking)
 
 const notify = async (payload: any) => {
   try {
@@ -87,6 +88,7 @@ const buildSchedule = (booking: any) => {
   const start = eventStart(booking)
   return {
     bookingDate: dateStrOf(booking),
+    timezone: eventStart(booking).tz(),
     startTime: booking.startTime,
     endTime: booking.endTime,
     durationMinutes: booking.durationMinutes,
@@ -254,13 +256,19 @@ const previewQuote = async (
   const artistProfile = await ArtistProfile.findOne({ user: input.artist })
   if (!artistProfile) throw new AppError(httpStatus.NOT_FOUND, 'Professional profile not found')
   const travel = await computeTravel(user, artistProfile, input.visitType, input.address)
-  return buildPreview({
+  const preview = await buildPreview({
     artistId: String(input.artist),
     visitType: input.visitType,
     distanceKm: travel.distanceKm,
     travelFee: travel.travelFee,
     quotedAmount: input.quotedAmount ?? null,
   })
+  const timezone = await getServiceTimezone({
+    artistId: input.artist,
+    visitType: input.visitType,
+    addressId: input.address,
+  })
+  return { ...preview, timezone }
 }
 
 // -------------------------------------------------------------------------
@@ -272,8 +280,22 @@ const checkSlot = async (input: {
   startTime: string
   endTime: string
   quoteId?: string | undefined
+  visitType?: string | undefined
+  address?: string | undefined
 }) => {
+  // The times are in the service location's zone: an existing quote already knows it.
+  const existing = mongoose.isValidObjectId(input.quoteId)
+    ? await Booking.findById(input.quoteId).select('timezone')
+    : null
+  const timezone =
+    existing?.timezone ||
+    (await getServiceTimezone({
+      artistId: input.artist,
+      visitType: input.visitType,
+      addressId: input.address,
+    }))
   return checkQuoteSlot({
+    timezone,
     artistId: input.artist,
     bookingDate: input.bookingDate,
     startTime: input.startTime,
@@ -330,16 +352,22 @@ const createQuote = async (
     )
   }
 
-  // Slot is checked BEFORE the row is written, then the row itself holds the slot.
+  // A request does not hold the slot (see HOLDS_SLOT_FILTER); sending the price does.
+  const timezone = await getServiceTimezone({
+    artistId: input.artist,
+    visitType: input.visitType,
+    addressId: input.address,
+  })
   await assertQuoteSlotAvailable({
+    timezone,
     artistId: input.artist,
     bookingDate: input.bookingDate,
     startTime: input.startTime,
     endTime: input.endTime,
   })
 
-  const start = moment(`${input.bookingDate} ${input.startTime}`, 'YYYY-MM-DD HH:mm')
-  const end = moment(`${input.bookingDate} ${input.endTime}`, 'YYYY-MM-DD HH:mm')
+  const start = parseInZone(input.bookingDate, input.startTime, timezone)
+  const end = parseInZone(input.bookingDate, input.endTime, timezone)
   const durationMinutes = end.diff(start, 'minutes')
 
   // Needs time for: artist reply -> customer accept -> balance charge 24h before.
@@ -379,6 +407,7 @@ const createQuote = async (
     address: addressId,
     serviceLocationSnapshot,
     bookingDate: toAppointmentDate(input.bookingDate),
+    timezone,
     startTime: input.startTime,
     endTime: input.endTime,
     durationMinutes,
@@ -459,7 +488,26 @@ const createQuote = async (
 // -------------------------------------------------------------------------
 // 2. Artist sends (or revises) the price.
 // -------------------------------------------------------------------------
-const sendQuote = async (
+const pricingLocks = new Set<string>()
+
+/** Sending a price is what holds the slot, so one artist prices one quote at a time. */
+const sendQuote = async (...args: Parameters<typeof priceQuote>) => {
+  const artistId = idOf(args[0])
+  if (pricingLocks.has(artistId)) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'Another quote is being sent. Please wait a moment and try again.'
+    )
+  }
+  pricingLocks.add(artistId)
+  try {
+    return await priceQuote(...args)
+  } finally {
+    pricingLocks.delete(artistId)
+  }
+}
+
+const priceQuote = async (
   user: IUser,
   id: string,
   input: { quotedAmount: number; note?: string | undefined; validUntil?: Date | undefined }
@@ -486,8 +534,9 @@ const sendQuote = async (
     )
   }
 
-  // Slot must STILL be free (blocked date / schedule change since the request).
+  // Slot must STILL be free: a request never held it, so another quote may have taken it.
   await assertQuoteSlotAvailable({
+    timezone: eventStart(booking).tz(),
     artistId: booking.artist,
     bookingDate: dateStrOf(booking),
     startTime: booking.startTime,
@@ -644,6 +693,7 @@ const acceptQuote = async (
     // Slot re-check: the schedule is validated AGAIN right before money moves.
     await assertQuoteSlotAvailable({
       artistId: booking.artist,
+      timezone: eventStart(booking).tz(),
       bookingDate: dateStrOf(booking),
       startTime: booking.startTime,
       endTime: booking.endTime,

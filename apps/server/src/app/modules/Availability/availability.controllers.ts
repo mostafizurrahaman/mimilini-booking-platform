@@ -81,7 +81,7 @@ const getArtistAvailableDaysInMonth = catchAsync(async (req, res) => {
 
 const getArtistAvailableSlotsForDate = catchAsync(async (req, res) => {
   const { artistId } = req.params
-  const { date, serviceId } = req.query
+  const { date, serviceId, addressId } = req.query
 
   let durationMinutes = 60
   if (serviceId) {
@@ -94,7 +94,8 @@ const getArtistAvailableSlotsForDate = catchAsync(async (req, res) => {
   const result = await availabilityServices.getArtistAvailableSlotsForDate(
     artistId as string,
     date as string | undefined,
-    durationMinutes
+    durationMinutes,
+    addressId as string | undefined
   )
 
   sendResponse(res, {

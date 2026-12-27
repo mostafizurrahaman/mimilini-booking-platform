@@ -1,3 +1,4 @@
+import { bookingStart } from '@app/libs/timezone'
 import { logger } from '@app/libs/logger'
 import {
   Account,
@@ -550,10 +551,7 @@ const handleChargeRefunded = async (charge: Stripe.Charge) => {
       if (artistProfile) {
         artistProfile.cancelBookingCount = (artistProfile.cancelBookingCount || 0) + 1
         const platformSettings = await PlatformSettings.getSettings()
-        const appointmentDateTime = moment(
-          `${moment(booking.bookingDate).format('YYYY-MM-DD')} ${booking.startTime}`,
-          'YYYY-MM-DD HH:mm'
-        )
+        const appointmentDateTime = bookingStart(booking)
         const hoursUntilAppointment = appointmentDateTime.isValid()
           ? appointmentDateTime.diff(moment(), 'hours', true)
           : 0
