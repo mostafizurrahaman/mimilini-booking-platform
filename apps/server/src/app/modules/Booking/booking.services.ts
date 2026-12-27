@@ -20,6 +20,7 @@ import {
   Availability,
   Booking,
   BOOKING_STATUS,
+  QUOTE_STATUS,
   NOTIFICATION_TYPE,
   BookingHistory,
   BOOKING_TIMELINE_MILESTONE,
@@ -1187,7 +1188,35 @@ const voidOrCreditNoteInvoice = async (
 /**
  * Customer specific cancellation service
  */
-const customerCancelBooking = async (
+// One cancellation per booking at a time (single PM2 instance). Separate from the quote
+// money lock, which cancelQuoteBooking takes inside this one.
+const cancelLocks = new Map<string, Promise<unknown>>()
+const withCancelLock = async <T>(bookingId: string, task: () => Promise<T>): Promise<T> => {
+  const previous = cancelLocks.get(bookingId) || Promise.resolve()
+  const next = previous.catch(() => null).then(task)
+  cancelLocks.set(bookingId, next)
+  try {
+    return await next
+  } finally {
+    if (cancelLocks.get(bookingId) === next) cancelLocks.delete(bookingId)
+  }
+}
+
+/** Work has started or a no-show is under review: only an admin decides from here. */
+const assertNotUnderWayOrDisputed = (status: string) => {
+  if (status === BOOKING_STATUS.IN_PROGRESS || status === BOOKING_STATUS.NO_SHOW_PENDING) {
+    throw new AppError(httpStatus.BAD_REQUEST, `Cannot cancel a booking that is '${status}'`)
+  }
+}
+
+/** A quote cancelled before it was accepted must not stay 'requested' / 'quoted'. */
+const closeUnacceptedQuote = (booking: any, reason: string) => {
+  if (booking.source !== 'quote' || !booking.quote) return
+  booking.quote.status = QUOTE_STATUS.CLOSED
+  booking.quote.closedReason = reason
+}
+
+const customerCancelUnlocked = async (
   user: IUser,
   bookingId: string,
   cancellationReason?: string
@@ -1220,6 +1249,7 @@ const customerCancelBooking = async (
       `Cannot cancel booking that is already '${booking.status}'`
     )
   }
+  assertNotUnderWayOrDisputed(booking.status)
 
   const isInitialPaid = booking.initialPayment.status === PAYMENT_STAGE_STATUS.CAPTURED
   const isBalancePaid =
@@ -1233,6 +1263,7 @@ const customerCancelBooking = async (
 
   // Pre-payment cancellation (Rule 1): Customer cancels before paying/confirming -> no charge, no refund
   if (!isInitialPaid) {
+    closeUnacceptedQuote(booking, cancellationReason.trim())
     booking.status = BOOKING_STATUS.CANCELLED
     if (booking.rescheduleRequest && booking.rescheduleRequest.status === 'pending') {
       booking.rescheduleRequest.status = 'declined'
@@ -1592,6 +1623,24 @@ const customerCancelBooking = async (
     booking.cancellationFeeCharged = 0
   }
 
+  // Wallet credit the client spent on this booking goes back, as on every other cancel path
+  if (booking.platformCreditApplied > 0) {
+    const alreadyRestored = await WalletLedger.findOne({
+      booking: booking._id,
+      source: WALLET_SOURCE.BOOKING_ROLLBACK,
+    })
+    if (!alreadyRestored) {
+      await walletServices.creditUserWallet({
+        userId: booking.customer._id,
+        amount: booking.platformCreditApplied,
+        source: WALLET_SOURCE.BOOKING_ROLLBACK,
+        bookingId: booking._id,
+        bookingGroupId: booking.bookingGroupId,
+        description: `Booking #${booking.bookingNumber} late cancellation - platform credit restored`,
+      })
+    }
+  }
+
   booking.status = BOOKING_STATUS.CANCELLED
   booking.cancelledBy = user._id
   booking.cancelledByRole = isAdmin && !isCustomer ? 'admin' : 'customer'
@@ -1671,7 +1720,7 @@ const customerCancelBooking = async (
 /**
  * Artist specific cancellation service
  */
-const artistCancelBooking = async (
+const artistCancelUnlocked = async (
   user: IUser,
   bookingId: string,
   cancellationReason?: string
@@ -1704,6 +1753,7 @@ const artistCancelBooking = async (
       `Cannot cancel booking that is already '${booking.status}'`
     )
   }
+  assertNotUnderWayOrDisputed(booking.status)
 
   const isInitialPaid = booking.initialPayment.status === PAYMENT_STAGE_STATUS.CAPTURED
   const isBalancePaid =
@@ -1716,6 +1766,14 @@ const artistCancelBooking = async (
 
   // Pre-payment cancellation: Professional cancels before payment/confirmation -> no charge, no refund
   if (!isInitialPaid) {
+    closeUnacceptedQuote(booking, cancellationReason.trim())
+    // Z-10: free the promo code for the customer (usageCount only rises on deposit capture)
+    if (booking.promoCode) {
+      await PromoCodeUsage.deleteOne({
+        promoCode: booking.promoCode,
+        user: (booking.customer as any)._id || booking.customer,
+      })
+    }
     booking.status = BOOKING_STATUS.CANCELLED
     if (booking.rescheduleRequest && booking.rescheduleRequest.status === 'pending') {
       booking.rescheduleRequest.status = 'declined'
@@ -2042,7 +2100,16 @@ const artistCancelBooking = async (
  * Cancel Booking adhering to the 24h refund / forfeiture policy
  * Routes to customerCancelBooking or artistCancelBooking based on role, or executes admin cancellation.
  */
-const cancelBooking = async (user: IUser, bookingId: string, cancellationReason?: string) => {
+const customerCancelBooking = (user: IUser, bookingId: string, cancellationReason?: string) =>
+  withCancelLock(bookingId, () => customerCancelUnlocked(user, bookingId, cancellationReason))
+
+const artistCancelBooking = (user: IUser, bookingId: string, cancellationReason?: string) =>
+  withCancelLock(bookingId, () => artistCancelUnlocked(user, bookingId, cancellationReason))
+
+const cancelBooking = (user: IUser, bookingId: string, cancellationReason?: string) =>
+  withCancelLock(bookingId, () => cancelUnlocked(user, bookingId, cancellationReason))
+
+const cancelUnlocked = async (user: IUser, bookingId: string, cancellationReason?: string) => {
   if (!cancellationReason || !cancellationReason.trim()) {
     throw new AppError(httpStatus.BAD_REQUEST, 'Cancellation reason is required to cancel a booking')
   }
@@ -2072,11 +2139,11 @@ const cancelBooking = async (user: IUser, bookingId: string, cancellationReason?
   }
 
   if (isCustomer) {
-    return customerCancelBooking(user, bookingId, cancellationReason)
+    return customerCancelUnlocked(user, bookingId, cancellationReason)
   }
 
   if (isArtist) {
-    return artistCancelBooking(user, bookingId, cancellationReason)
+    return artistCancelUnlocked(user, bookingId, cancellationReason)
   }
 
   // Admin cancellation
@@ -2526,6 +2593,10 @@ const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: stri
   }
 
   const transferGroup = booking.bookingGroupId || `GRP-${booking.bookingNumber}`
+  const statusBeforeAttempt = booking.balancePayment.status
+  const balanceDueAt =
+    booking.balancePayment.dueDate ||
+    bookingStart(booking).subtract(24, 'hours').toDate()
 
   try {
     const piParams: Stripe.PaymentIntentCreateParams = {
@@ -2692,6 +2763,17 @@ const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: stri
       throw new Error(`PaymentIntent status: ${paymentIntent.status}`)
     }
   } catch (err: any) {
+    // Paying early and failing changes nothing: the auto charge still runs on the due date
+    if (
+      statusBeforeAttempt !== PAYMENT_STAGE_STATUS.FAILED &&
+      booking.balancePayment.status !== PAYMENT_STAGE_STATUS.CAPTURED &&
+      moment().isBefore(balanceDueAt)
+    ) {
+      throw new AppError(
+        httpStatus.PAYMENT_REQUIRED,
+        `Balance payment failed: ${err?.message || 'Card declined'}. Your booking is not affected, please try another card.`
+      )
+    }
     booking.balancePayment.status = PAYMENT_STAGE_STATUS.FAILED
     if (!booking.balancePayment.rectificationDeadline) {
       booking.balancePayment.rectificationDeadline = moment().add(2, 'hours').toDate()
@@ -4375,6 +4457,7 @@ const declineBooking = async (user: IUser, bookingId: string, reason?: string) =
   }
 
   const trimmedReason = reason.trim()
+  closeUnacceptedQuote(booking, trimmedReason)
   booking.status = BOOKING_STATUS.DECLINED
   booking.cancellationReason = trimmedReason
   booking.cancelledAt = new Date()
@@ -4606,14 +4689,11 @@ const customerSign = async (
     throw new AppError(httpStatus.FORBIDDEN, 'Only the client can sign for this booking')
   }
 
-  if (
-    booking.status !== BOOKING_STATUS.COMPLETED &&
-    booking.status !== BOOKING_STATUS.CONFIRMED &&
-    booking.status !== BOOKING_STATUS.RESCHEDULED
-  ) {
+  // Signing releases the payout, so the service must be marked completed first
+  if (booking.status !== BOOKING_STATUS.COMPLETED) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      `Cannot sign a booking with status '${booking.status}'. Service must be confirmed, completed or rescheduled.`
+      `Cannot sign a booking with status '${booking.status}'. The professional must complete the service first.`
     )
   }
 
@@ -4817,6 +4897,9 @@ const requestReschedule = async (
     )
   }
 
+  if (booking.source === 'quote' && booking.initialPayment?.status !== PAYMENT_STAGE_STATUS.CAPTURED) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'A quote can be rescheduled only after it is accepted')
+  }
   assertNotRefundedOrFailedPayment(booking, 'reschedule booking')
 
   const timezone = booking.timezone || BUSINESS_TIMEZONE
@@ -5103,6 +5186,9 @@ const respondReschedule = async (
     )
   }
 
+  if (booking.source === 'quote' && booking.initialPayment?.status !== PAYMENT_STAGE_STATUS.CAPTURED) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'A quote can be rescheduled only after it is accepted')
+  }
   assertNotRefundedOrFailedPayment(booking, 'respond to reschedule')
 
   // Check if reschedule request has expired (24-hour response window or <= 2 hours before appointment)
@@ -6163,6 +6249,27 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
 /**
  * Get all bookings with stats for Admin (Figma Admin/5.png)
  */
+/** Payment label shown on the dashboard, same in the list and the recent widget. */
+const adminPaymentStatus = (b: any): string => {
+  const paid = (stage: any) =>
+    stage?.status === PAYMENT_STAGE_STATUS.CAPTURED || stage?.status === PAYMENT_STAGE_STATUS.REFUNDED
+  if (b.status === BOOKING_STATUS.CANCELLED || b.status === BOOKING_STATUS.DECLINED) {
+    if (b.depositForfeited) return 'Partial Refund'
+    return paid(b.initialPayment) || b.platformCreditIssued > 0 ? 'Refunded' : 'No Payment'
+  }
+  if (b.balancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) return 'Paid'
+  if (b.balancePayment?.status === PAYMENT_STAGE_STATUS.PROCESSING) return 'Processing Balance'
+  if (b.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) return 'Partial (20% Paid)'
+  return 'Pending'
+}
+
+/** Lets the dashboard tell quote bookings apart. */
+const adminQuoteFields = (b: any) => ({
+  source: b.source,
+  quote: b.source === 'quote' ? b.quote : null,
+  advancePayment: b.source === 'quote' ? b.advancePayment : null,
+})
+
 const getAllBookingsAdmin = async (query: {
   page?: string | number
   limit?: string | number
@@ -6181,6 +6288,7 @@ const getAllBookingsAdmin = async (query: {
   const skip = (page - 1) * limit
 
   const filter: any = {}
+  const and: any[] = []
 
   // Search by bookingNumber or customer/artist name/email
   if (query.search?.trim()) {
@@ -6191,11 +6299,13 @@ const getAllBookingsAdmin = async (query: {
     ).lean()
     const userIds = matchingUsers.map((u) => u._id)
 
-    filter.$or = [
-      { bookingNumber: searchRegex },
-      { customer: { $in: userIds } },
-      { artist: { $in: userIds } },
-    ]
+    and.push({
+      $or: [
+        { bookingNumber: searchRegex },
+        { customer: { $in: userIds } },
+        { artist: { $in: userIds } },
+      ],
+    })
   }
 
   // Status Filter
@@ -6237,7 +6347,8 @@ const getAllBookingsAdmin = async (query: {
       { category: query.category },
       '_id'
     ).lean()
-    filter.service = { $in: matchingServices.map((s) => s._id) }
+    const serviceIds = matchingServices.map((s) => s._id)
+    and.push({ $or: [{ service: { $in: serviceIds } }, { services: { $in: serviceIds } }] })
   }
 
   // Visit Type Filter
@@ -6252,13 +6363,15 @@ const getAllBookingsAdmin = async (query: {
       filter['balancePayment.status'] = PAYMENT_STAGE_STATUS.CAPTURED
     } else if (ps === 'pending') {
       filter['balancePayment.status'] = { $ne: PAYMENT_STAGE_STATUS.CAPTURED }
-      filter.status = { $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED] }
+      and.push({ status: { $nin: [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED] } })
     } else if (ps === 'refunded') {
-      filter.$or = [
-        { status: BOOKING_STATUS.CANCELLED },
-        { 'balancePayment.status': PAYMENT_STAGE_STATUS.REFUNDED },
-        { 'initialPayment.status': PAYMENT_STAGE_STATUS.REFUNDED },
-      ]
+      and.push({
+        $or: [
+          { status: BOOKING_STATUS.CANCELLED },
+          { 'balancePayment.status': PAYMENT_STAGE_STATUS.REFUNDED },
+          { 'initialPayment.status': PAYMENT_STAGE_STATUS.REFUNDED },
+        ],
+      })
     }
   }
 
@@ -6272,6 +6385,8 @@ const getAllBookingsAdmin = async (query: {
       filter.bookingDate.$lte = moment(query.endDate).endOf('day').toDate()
     }
   }
+
+  if (and.length) filter.$and = and
 
   // Sorting
   const sortField = query.sortBy || 'createdAt'
@@ -6316,16 +6431,7 @@ const getAllBookingsAdmin = async (query: {
     ])
 
   const formattedBookings = bookings.map((b: any) => {
-    let paymentStatus = 'Pending'
-    if (b.status === BOOKING_STATUS.CANCELLED || b.status === BOOKING_STATUS.DECLINED) {
-      paymentStatus = b.depositForfeited ? 'Partial Refund' : 'Refunded'
-    } else if (b.balancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
-      paymentStatus = 'Paid'
-    } else if (b.balancePayment?.status === PAYMENT_STAGE_STATUS.PROCESSING) {
-      paymentStatus = 'Processing Balance'
-    } else if (b.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
-      paymentStatus = 'Partial (20% Paid)'
-    }
+    const paymentStatus = adminPaymentStatus(b)
 
     const pdfInfo = resolveFinalDisplayedPdfUrl(b, 'admin')
     const cancellationNotices = resolveCancellationNoticeTexts(b, platformSettings)
@@ -6336,6 +6442,7 @@ const getAllBookingsAdmin = async (query: {
       bookingGroupId: b.bookingGroupId,
       customer: b.customer,
       artist: b.artist,
+      ...adminQuoteFields(b),
       service: b.service,
       services: b.services,
       category:
@@ -6420,16 +6527,12 @@ const getRecentBookingsAdmin = async (queryLimit = 6) => {
     .lean()
 
   const formattedRecent = bookings.map((b: any) => {
-    let paymentStatus = 'Pending'
-    if (b.status === BOOKING_STATUS.CANCELLED || b.status === BOOKING_STATUS.DECLINED) {
-      paymentStatus = 'Refunded'
-    } else if (b.balancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
-      paymentStatus = 'Paid'
-    }
+    const paymentStatus = adminPaymentStatus(b)
 
     return {
       id: b.bookingNumber,
       bookingId: b._id,
+      ...adminQuoteFields(b),
       customer: {
         _id: b.customer?._id,
         name: b.customer?.name || 'Client',
@@ -6550,6 +6653,7 @@ const getBookingDetailsAdmin = async (bookingId: string) => {
       bookingNumber: booking.bookingNumber,
       status: booking.status,
       visitType: booking.visitType,
+      ...adminQuoteFields(booking),
       ...getBookingTimes(booking),
       bookingDate: booking.bookingDate,
       startTime: booking.startTime,

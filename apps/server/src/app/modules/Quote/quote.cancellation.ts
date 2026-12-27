@@ -353,6 +353,30 @@ const penaliseArtist = async (
   return { total, suspend }
 }
 
+/** The advance could not be reversed: record it as owed. Not a cancellation by the artist. */
+const oweAdvance = async (booking: any, hours: number, amount: number, reason: string) => {
+  const artistId = idOf(booking.artist)
+  const settings = await PlatformSettings.getSettings()
+  const calc = calculateArtistCancellationPenalty(booking.totalBookingPrice || 0, hours, settings)
+  await Penalty.create({
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    customer: idOf(booking.customer),
+    artist: artistId,
+    bookingAmount: booking.totalBookingPrice,
+    budgetTier: calc.budgetTier,
+    timeframeTier: calc.timeframeTier,
+    penaltyAmount: amount,
+    advanceRecoveryAmount: amount,
+    currency: 'AUD',
+    reason: `Advance not returned after the client cancelled: ${reason}`,
+    isPenaltyRequired: true,
+    status: PENALTY_STATUS.PENDING,
+    deductedFromWallet: false,
+  })
+  await ArtistProfile.updateOne({ user: artistId }, { $set: { isPenaltyRequired: true } })
+}
+
 /** Cancels an accepted quote booking for the customer or the professional. */
 export const cancelQuoteBooking = async (
   user: IUser,
@@ -445,6 +469,16 @@ export const cancelQuoteBooking = async (
         { description: 'Advance (30%) taken back', amount: retrieved ? sent : 0 },
         { description: 'Cancellation penalty (to be paid)', amount: penalty.total },
       ])
+    } else if (result.artistTotal <= 0 && sent > 0) {
+      // Early cancel after the advance went out (balance paid early, or rescheduled later)
+      const retrieved = await retrieveAdvance(booking)
+      if (!retrieved) await oweAdvance(booking, hours, sent, reason)
+      await issueArtistAdjustment(booking, [
+        {
+          description: retrieved ? 'Advance (30%) taken back' : 'Advance (30%) to be returned',
+          amount: sent,
+        },
+      ])
     } else if (result.artistTotal > 0) {
       const topUp = round2(Math.max(0, result.artistTotal - sent))
       await payArtistShare(booking, topUp)
@@ -480,7 +514,9 @@ export const cancelQuoteBooking = async (
         ? `Booking cancelled.${penalty.total > 0 ? ` A penalty of $${penalty.total} AUD was issued.` : ''}${penalty.suspend ? ' Your account has been SUSPENDED for a last-moment cancellation.' : ''}`
         : result.artistTotal > 0
           ? `The client cancelled. Your compensation is $${result.artistTotal} AUD in total.`
-          : 'The client cancelled the booking. No payout applies.'
+          : sent > 0
+            ? `The client cancelled. The advance of $${sent} AUD is taken back.`
+            : 'The client cancelled the booking. No payout applies.'
 
     await bookingServices.recordBookingHistory({
       booking: booking._id,

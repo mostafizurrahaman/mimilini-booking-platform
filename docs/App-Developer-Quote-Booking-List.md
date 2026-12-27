@@ -5,7 +5,7 @@
 - Shob API er age `/api/v1` hobe.
 - Login lagbe: header `Authorization: Bearer <accessToken>`
 - Response: `{ success, message, data }`. List hole `meta` o ashe. Error hole `message` user ke dekhan.
-- Date `YYYY-MM-DD`, time `HH:mm`. Shob **Sydney time**. UTC te convert korben na.
+- Date `YYYY-MM-DD`, time `HH:mm`. **Service jekhane hobe shei jaygar time**. UTC te convert korben na. Dekhate `bookingDateLocal`, `startTime`, `timezone` use korun ([change list](App-and-Dashboard-Changes.md)).
 - Quote er `id` ar booking er `id` **eki**. Tai accept er por `/bookings/:id` API gulo oi id diye cholbe.
 
 ## 1. Puro flow ek nojore
@@ -46,7 +46,7 @@
 
 ### 3.1 `GET /quotes/slot-check` (Customer, Artist)
 **Kothay:** request form e date/time select korar por.
-**Query:** `artist`, `bookingDate`, `startTime`, `endTime`, `quoteId?`
+**Query:** `artist`, `bookingDate`, `startTime`, `endTime`, `quoteId?`; home visit hole `visitType`, `address`
 **Ferot:** `{ available, reason }`. `available=false` hole `reason` dekhan, submit button off.
 
 ### 3.2 `POST /quotes/preview` (Customer)
@@ -69,8 +69,8 @@
   "guestCount": 3,
   "eventType": "Wedding",
   "requirements": "Bridal makeup",
-  "budgetMin": 500,
-  "budgetMax": 1000
+  "budgetMin": 1500,
+  "budgetMax": 2000
 }
 ```
 Lagbei: `artist, bookingDate, startTime, endTime, visitType, guestCount, requirements`. Event onto 2 din pore hote hobe.
@@ -94,7 +94,7 @@ Lagbei: `artist, bookingDate, startTime, endTime, visitType, guestCount, require
 - `schedule.artistMustReplyBy`, `customerMustAcceptBy`, `balanceChargeAt`, `eventStartsAt`
 
 ### 3.6 `PATCH /quotes/:id/price` (Artist)
-**Kothay:** quote details e "Send Price" / "Edit Price".
+**Kothay:** quote details e "Send Price" / "Edit Price". Dam pathale slot atke; request e atke na.
 **Body:** `{ "quotedAmount": 1000, "note": "...", "validUntil": "2027-01-20T10:00:00+11:00" }`
 - `quotedAmount`: GST chara, travel fee chara.
 - `validUntil` na dile 7 din.
@@ -217,7 +217,7 @@ Response er `finalDisplayedPdfUrl` thakle seta khulun. Cancel er por:
 
 | API | Ke | Ki jonno |
 | --- | --- | --- |
-| `GET /schedules/slots/:artistId` | Sobai | Ek diner khali time |
+| `GET /schedules/slots/:artistId` | Sobai | Ek diner khali time (home visit hole `?addressId=`) |
 | `GET /schedules/calendar/:artistId` | Sobai | Masher khali din |
 | `GET /schedules/my-calendar` | Artist | Nijer calendar |
 | `GET /schedules`, `POST /schedules`, `PATCH /schedules` | Artist | Working hour dekha, banano, bodlano |
