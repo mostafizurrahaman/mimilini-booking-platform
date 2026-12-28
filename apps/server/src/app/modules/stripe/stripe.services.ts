@@ -310,6 +310,20 @@ const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
     return
   }
 
+  // Credit belonging to another booking can cover part of an invoice. Taking the smaller amount
+  // would settle the balance short, so it goes back and the full balance stays due.
+  const shortBy = Math.round((booking.balancePayment?.amount || 0) * 100) - invoice.amount_paid
+  if (shortBy > 5) {
+    await stripe.refunds.create(
+      { payment_intent: paymentIntentId },
+      { idempotencyKey: `short-invoice-${invoice.id}` }
+    )
+    logger.error(
+      `[Stripe Webhook] Invoice ${invoice.id} paid $${invoice.amount_paid / 100} of the $${booking.balancePayment.amount} balance of ${booking.bookingNumber}: refunded`
+    )
+    return
+  }
+
   booking.balancePayment.status = PAYMENT_STAGE_STATUS.CAPTURED
   booking.balancePayment.paidAt = new Date()
   booking.balancePayment.stripePaymentIntentId = paymentIntentId

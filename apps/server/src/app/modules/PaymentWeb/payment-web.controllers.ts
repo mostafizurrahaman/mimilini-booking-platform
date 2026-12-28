@@ -415,20 +415,79 @@ export const renderDeleteAccountPage = (_req: Request, res: Response) => {
   res.status(200).send(getBaseHtml('Delete Account', content))
 }
 
-// Page Stripe returns a professional to after onboarding (STRIPE_RETURN_URL)
-export const renderOnboardingComplete = (_req: Request, res: Response) => {
-  const content = `
-    <h1 style="font-size: 22px; margin-bottom: 12px;">Stripe details submitted</h1>
-    <p style="color: #64748B; line-height: 1.6;">
-      You can close this page and return to the ${siteName} app. Your payout account status
-      updates there once Stripe has checked your details.
-    </p>
-  `
-
+// Pages for Stripe onboarding, in the same style as the payment pages
+const sendPage = (res: Response, status: number, title: string, content: string) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
   res.setHeader(
     'Content-Security-Policy',
     "default-src 'self' 'unsafe-inline' https: data:; img-src https: data:; font-src https: data:;"
   )
-  res.status(200).send(getBaseHtml('Onboarding Complete', content))
+  res.status(status).send(getBaseHtml(title, content))
 }
+
+const onboardingContent = (params: {
+  icon: 'success' | 'cancel'
+  title: string
+  subtitle: string
+  badge: string
+  next: string
+}) => `
+    <div class="icon-wrapper icon-${params.icon}">
+      <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        ${
+          params.icon === 'success'
+            ? '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline>'
+            : '<circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line>'
+        }
+      </svg>
+    </div>
+    <h1 class="title">${params.title}</h1>
+    <p class="subtitle">${params.subtitle}</p>
+
+    <div class="details-box">
+      <div class="detail-row">
+        <span class="detail-label">Status</span>
+        <span class="detail-value"><span class="badge badge-${params.icon}">${params.badge}</span></span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">Next step</span>
+        <span class="detail-value">${params.next}</span>
+      </div>
+    </div>
+
+    <div class="actions">
+      <a href="stunneralert://payment-result?status=${params.icon}&type=onboarding" class="btn btn-primary">
+        Return to app
+      </a>
+    </div>
+  `
+
+// Page Stripe returns a professional to after onboarding (STRIPE_RETURN_URL)
+export const renderOnboardingComplete = (_req: Request, res: Response) =>
+  sendPage(
+    res,
+    200,
+    'Onboarding Complete',
+    onboardingContent({
+      icon: 'success',
+      title: 'Details submitted',
+      subtitle: 'Stripe has received your details. Your payout status updates in the app once they are checked.',
+      badge: 'Submitted',
+      next: `Return to the ${siteName} app`,
+    })
+  )
+
+// Shown instead of a JSON error when a refresh link is old or incomplete
+export const renderOnboardingLinkExpired = (res: Response) =>
+  sendPage(
+    res,
+    410,
+    'Link Expired',
+    onboardingContent({
+      icon: 'cancel',
+      title: 'This link has expired',
+      subtitle: 'For your security, payout setup links only work for a limited time.',
+      badge: 'Expired',
+      next: 'Open the app and tap Connect again',
+    })
+  )
