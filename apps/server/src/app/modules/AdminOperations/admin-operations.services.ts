@@ -241,6 +241,12 @@ const getAdminDashboardOverview = async (timeframe: 'daily' | 'weekly' | 'monthl
   }
 }
 
+/** Money actually given back. The list, its filters and the detail view all use this. */
+const isRefunded = (booking: any): boolean =>
+  (booking.platformCreditIssued || 0) > 0 ||
+  booking.initialPayment?.status === 'refunded' ||
+  booking.balancePayment?.status === 'refunded'
+
 /**
  * 2. Admin Cancellation & Refund Management (Figma Admin/7.png & Admin/8.png)
  */
@@ -258,7 +264,7 @@ const getAdminRefunds = async (query: {
   const skip = (page - 1) * limit
 
   // Summary Metrics
-  const [totalRefundAgg, pendingCount, cancellationCount] = await Promise.all([
+  const [totalRefundAgg, cancellationCount] = await Promise.all([
     Booking.aggregate([
       {
         $match: {
@@ -272,10 +278,6 @@ const getAdminRefunds = async (query: {
       // Only money actually given back (wallet credit)
       { $group: { _id: null, total: { $sum: { $ifNull: ['$platformCreditIssued', 0] } } } },
     ]),
-    Booking.countDocuments({
-      status: BOOKING_STATUS.CANCELLED,
-      'initialPayment.status': 'pending',
-    }),
     Booking.countDocuments({ status: BOOKING_STATUS.CANCELLED }),
   ])
 
@@ -291,9 +293,12 @@ const getAdminRefunds = async (query: {
   }
 
   if (query.status === 'approved') {
-    filterCond.platformCreditIssued = { $gt: 0 }
-  } else if (query.status === 'pending') {
-    filterCond['initialPayment.status'] = 'pending'
+    // Same rule as isRefunded()
+    filterCond.$or = [
+      { platformCreditIssued: { $gt: 0 } },
+      { 'initialPayment.status': 'refunded' },
+      { 'balancePayment.status': 'refunded' },
+    ]
   } else if (query.status === 'rejected') {
     filterCond._id = {
       $in: await BookingHistory.distinct('booking', {
@@ -301,8 +306,8 @@ const getAdminRefunds = async (query: {
         title: 'Refund Rejected by Admin',
       }),
     }
-  } else if (query.status === 'processing') {
-    // Wallet refunds are instant, so nothing is ever in processing
+  } else if (query.status === 'pending' || query.status === 'processing') {
+    // Wallet refunds are instant, so nothing is ever waiting
     filterCond._id = { $in: [] }
   }
 
@@ -342,14 +347,7 @@ const getAdminRefunds = async (query: {
   ])
 
   const refundRows = bookings.map((b, idx) => {
-    const refundStatus =
-      b.initialPayment?.status === 'refunded' || (b.platformCreditIssued && b.platformCreditIssued > 0)
-        ? 'Approved'
-        : b.initialPayment?.status === 'pending'
-          ? 'Pending'
-          : b.status === BOOKING_STATUS.CANCELLED
-            ? 'Approved'
-            : 'Processing'
+    const refundStatus = isRefunded(b) ? 'Approved' : 'No Refund'
 
     const refundAmount = b.platformCreditIssued || 0
 
@@ -376,7 +374,7 @@ const getAdminRefunds = async (query: {
   return {
     metrics: {
       totalRefundValue,
-      pendingRefunds: pendingCount,
+      pendingRefunds: 0,
       cancellationRequests: cancellationCount,
     },
     meta: {
@@ -430,7 +428,7 @@ const getAdminRefundDetails = async (id: string) => {
     refundId: `RF-${moment(booking.cancelledAt || booking.createdAt).format('YYYY')}-${String(booking.bookingNumber).slice(-3)}`,
     bookingId: booking._id,
     bookingNumber: booking.bookingNumber,
-    refundStatus: refundAmount > 0 ? 'Paid' : 'No Refund',
+    refundStatus: isRefunded(booking) ? 'Paid' : 'No Refund',
     refundType: refundAmount <= 0 ? 'No Refund' : isFullRefund ? 'Full Refund' : 'Partial Refund',
 
     customerInformation: {
