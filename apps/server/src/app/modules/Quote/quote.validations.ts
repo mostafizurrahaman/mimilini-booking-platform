@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { requiredString, optionalString, optionalNumber } from '@repo/shared'
 import { VISIT_TYPE_VALUES, QUOTE_STATUS_VALUES } from '@repo/db'
+import { QUOTE_MIN_BUDGET_AUD } from './quote.constants'
 
 const hhmm = (fieldName: string) =>
   requiredString(fieldName).regex(
@@ -33,6 +34,11 @@ const previewQuoteSchema = z.object({
   }),
 })
 
+const quoteBudget = z.coerce
+  .number()
+  .min(QUOTE_MIN_BUDGET_AUD, `Quote budget must be at least $${QUOTE_MIN_BUDGET_AUD}`)
+  .optional()
+
 const createQuoteSchema = z.object({
   body: z.object({
     artist: requiredString('Professional ID'),
@@ -44,8 +50,8 @@ const createQuoteSchema = z.object({
     guestCount: z.coerce.number().int().min(1, 'Guest count must be at least 1'),
     eventType: optionalString('Event type'),
     requirements: requiredString('Requirements'),
-    budgetMin: z.coerce.number().min(0).optional(),
-    budgetMax: z.coerce.number().min(0).optional(),
+    budgetMin: quoteBudget,
+    budgetMax: quoteBudget,
   }),
 })
 

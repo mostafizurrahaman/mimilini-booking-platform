@@ -2927,9 +2927,9 @@ const issueCustomerStripeInvoice = async (booking: any) => {
   const lockKey = String(
     booking.customer?._id || booking.customer || booking._id || booking.bookingNumber
   )
-  const existingLock = customerInvoiceLocks.get(lockKey)
-  if (existingLock) {
-    await existingLock.catch(() => null)
+  // Looped: two waiters must not both start building an invoice when the first one finishes
+  while (customerInvoiceLocks.has(lockKey)) {
+    await customerInvoiceLocks.get(lockKey)?.catch(() => null)
   }
 
   const task = (async () => {
@@ -3013,7 +3013,11 @@ const issueCustomerStripeInvoice = async (booking: any) => {
           limit: 10,
         })
         let matched = existingInvoices.data.find(
-          (inv) => inv.metadata?.bookingNumber === booking.bookingNumber && inv.status !== 'void'
+          (inv) =>
+            inv.metadata?.bookingNumber === booking.bookingNumber &&
+            inv.status !== 'void' &&
+            // A draft with no lines would finalize as a paid $0 invoice
+            !(inv.status === 'draft' && !inv.total)
         )
         if (matched) {
           if (matched.status === 'draft') {
@@ -6007,6 +6011,24 @@ const getTimelineRoleMessages = (params: {
       }
 
     case BOOKING_TIMELINE_MILESTONE.PAYMENT_COMPLETED: {
+      if (t.toLowerCase().includes('advance released')) {
+        return {
+          customerTitle: 'Advance released to professional',
+          customerDescription: 'Part of your payment was sent to your professional as an advance',
+          artistTitle: 'Advance released',
+          artistDescription: desc,
+        }
+      }
+      if (t.toLowerCase().includes('quote accepted')) {
+        const paid = desc.replace(/^Customer accepted the quote and /, '')
+        return {
+          customerTitle: 'Quote accepted',
+          customerDescription: `You ${paid}`,
+          artistTitle: 'Quote accepted',
+          artistDescription: `${customerName} ${paid}`,
+        }
+      }
+
       const isBalance =
         desc.toLowerCase().includes('balance') ||
         desc.toLowerCase().includes('80%') ||
@@ -6403,6 +6425,7 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
 
     let customerTitle = roleMsgs.customerTitle
     let customerDescription = roleMsgs.customerDescription
+    const isQuoteEntry = /advance released|quote accepted/i.test(item.title || '')
 
     if (item.milestone === BOOKING_TIMELINE_MILESTONE.BOOKING_CREATED) {
       customerTitle = 'Booking request submitted'
@@ -6413,7 +6436,9 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
         (item.description || '').toLowerCase().includes('80%') ||
         (item.title || '').toLowerCase().includes('balance')
 
-      if (!isBalance) {
+      if (isQuoteEntry) {
+        // Keeps the texts worked out above
+      } else if (!isBalance) {
         customerTitle = 'Deposit Paid'
         customerDescription = 'You paid 20% deposit'
       } else {
@@ -6425,8 +6450,9 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
       customerDescription = item.customerDescription || roleMsgs.customerDescription
     }
 
-    const artistTitle = item.artistTitle || roleMsgs.artistTitle
-    const artistDescription = item.artistDescription || roleMsgs.artistDescription
+    const artistTitle = (!isQuoteEntry && item.artistTitle) || roleMsgs.artistTitle
+    const artistDescription =
+      (!isQuoteEntry && item.artistDescription) || roleMsgs.artistDescription
     const systemTitle =
       item.title === 'Booking Created' ? 'Booking request submitted' : item.title
     const systemDescription =

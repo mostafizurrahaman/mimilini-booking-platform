@@ -10,3 +10,7 @@ router.post('/connect', auth(AuthRoles.ARTIST), accountControllers.connectStripe
 router.get('/', auth(AuthRoles.ARTIST), accountControllers.getAccountById)
 router.get('/refresh', accountControllers.refreshAccount)
 export const accountRoutes = router
+
+const refreshRouter: Router = express.Router()
+refreshRouter.get('/refresh', accountControllers.refreshAccount)
+export const accountRefreshRoutes = refreshRouter

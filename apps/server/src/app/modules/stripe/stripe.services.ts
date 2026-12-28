@@ -260,6 +260,9 @@ const handlePaymentIntentSucceeded = async (paymentIntent: Stripe.PaymentIntent)
 
 // Invoice Payment Succeeded Event (When customer pays directly via the raised Stripe Invoice URL)
 const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
+  // The professional's RCTI carries the same booking number but is not the client's money
+  if (invoice.metadata?.type === 'RCTI') return
+
   const bookingNumber = invoice.metadata?.bookingNumber
   const booking = await Booking.findOne({
     $or: [{ stripeInvoiceId: invoice.id }, ...(bookingNumber ? [{ bookingNumber }] : [])],
@@ -277,17 +280,19 @@ const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
     return
   }
 
-  const rawPaymentIntent = (invoice as any).payment_intent
-  let paymentIntentId: string | null =
-    typeof rawPaymentIntent === 'string' ? rawPaymentIntent : rawPaymentIntent?.id || null
+  // Stripe also reports "paid" when nothing was charged: covered by customer credit, a $0 draft,
+  // or marked paid outside Stripe by us. Only a payment Stripe collected settles the balance.
+  // A failed read throws, so Stripe delivers the event again.
+  const payments = invoice.amount_paid
+    ? await stripe.invoicePayments.list({ invoice: invoice.id as string, status: 'paid' })
+    : null
+  const intent = payments?.data.find((p) => p.payment?.payment_intent)?.payment.payment_intent
+  const paymentIntentId: string | null = typeof intent === 'string' ? intent : intent?.id || null
   if (!paymentIntentId) {
-    try {
-      const payments = await stripe.invoicePayments.list({ invoice: invoice.id as string })
-      const intent = payments.data.find((p) => p.payment?.payment_intent)?.payment.payment_intent
-      paymentIntentId = typeof intent === 'string' ? intent : intent?.id || null
-    } catch (err: any) {
-      logger.warn(`[Stripe Webhook] Could not read payments of invoice ${invoice.id}: ${err?.message}`)
-    }
+    logger.warn(
+      `[Stripe Webhook] Invoice ${invoice.id} of booking ${booking.bookingNumber} is paid with no Stripe charge: balance left as it is`
+    )
+    return
   }
 
   // Money for a closed booking goes back; it never reopens the booking
@@ -295,23 +300,19 @@ const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
     booking.status === BOOKING_STATUS.CANCELLED ||
     booking.status === BOOKING_STATUS.DECLINED
   ) {
-    if (paymentIntentId) {
-      await stripe.refunds.create(
-        { payment_intent: paymentIntentId },
-        { idempotencyKey: `closed-invoice-${invoice.id}` }
-      )
-    }
+    await stripe.refunds.create(
+      { payment_intent: paymentIntentId },
+      { idempotencyKey: `closed-invoice-${invoice.id}` }
+    )
     logger.error(
-      `[Stripe Webhook] Invoice ${invoice.id} was paid for closed booking ${booking.bookingNumber}: ${paymentIntentId ? 'refunded' : 'REFUND IT MANUALLY'}`
+      `[Stripe Webhook] Invoice ${invoice.id} was paid for closed booking ${booking.bookingNumber}: refunded`
     )
     return
   }
 
   booking.balancePayment.status = PAYMENT_STAGE_STATUS.CAPTURED
   booking.balancePayment.paidAt = new Date()
-  if (paymentIntentId) {
-    booking.balancePayment.stripePaymentIntentId = paymentIntentId
-  }
+  booking.balancePayment.stripePaymentIntentId = paymentIntentId
   if (invoice.hosted_invoice_url) {
     booking.balancePayment.stripeReceiptUrl = invoice.hosted_invoice_url
   }
