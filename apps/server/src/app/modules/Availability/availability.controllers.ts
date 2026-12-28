@@ -53,7 +53,8 @@ const getAvailabilityByUserId = catchAsync(async (req, res) => {
 })
 
 const deleteAvailabilityById = catchAsync(async (req, res) => {
-  const result = await availabilityServices.deleteAvailabilityById(req.params.id as string)
+  const user = await getUserFromRequest(req)
+  const result = await availabilityServices.deleteAvailabilityById(user, req.params.id as string)
 
   sendResponse(res, {
     success: true,

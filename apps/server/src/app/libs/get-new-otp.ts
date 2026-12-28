@@ -1,5 +1,11 @@
 import { Types, type ClientSession } from 'mongoose'
-import { Otp, type IOtpDocument, type IOtpType } from '@repo/db'
+import {
+  Otp,
+  OTP_ATTEMPT_WINDOW_MS,
+  OTP_MAX_ATTEMPTS,
+  type IOtpDocument,
+  type IOtpType,
+} from '@repo/db'
 import { addTime, AppError, generateOtp } from '@repo/shared'
 import httpStatus from 'http-status'
 import configs from '@app/configs'
@@ -21,15 +27,28 @@ export const getNewOtp = async ({
 }: IGetOrCreateOtpOptions): Promise<IOtpDocument> => {
   const normalizedUserId = userId.toString()
 
-  if (checkCooldown) {
-    const existingOtp = await Otp.findOne({
-      user: normalizedUserId,
-      type,
-    })
+  const existingOtp = await Otp.findOne({
+    user: normalizedUserId,
+    type,
+  })
 
+  const now = Date.now()
+  const lastSentAt = existingOtp
+    ? new Date(existingOtp.updatedAt || existingOtp.createdAt).getTime()
+    : 0
+
+  // A new code does not give new guesses until the window has passed
+  const keepsAttempts = Boolean(existingOtp) && now - lastSentAt < OTP_ATTEMPT_WINDOW_MS
+
+  if (keepsAttempts && (existingOtp!.attempts ?? 0) >= OTP_MAX_ATTEMPTS) {
+    throw new AppError(
+      httpStatus.TOO_MANY_REQUESTS,
+      'Too many wrong codes. Please wait 15 minutes before requesting another one.'
+    )
+  }
+
+  if (checkCooldown) {
     if (existingOtp) {
-      const now = Date.now()
-      const lastSentAt = new Date(existingOtp.updatedAt || existingOtp.createdAt).getTime()
       const cooldownMs = cooldownSeconds * 1000
       const elapsed = now - lastSentAt
 
@@ -65,6 +84,7 @@ export const getNewOtp = async ({
         type,
         otp,
         expiresAt,
+        ...(keepsAttempts ? {} : { attempts: 0 }),
         updatedAt: new Date(),
       },
     },

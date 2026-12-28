@@ -110,10 +110,23 @@ const getAllPenalties = async (query: {
   }
 }
 
+const checkoutInFlight = new Map<string, Promise<any>>()
+
 /**
  * Artist creates a Stripe Checkout Session to pay a pending penalty directly
  */
-const createPenaltyCheckoutSession = async (user: IUser, penaltyId: string) => {
+const createPenaltyCheckoutSession = (user: IUser, penaltyId: string) => {
+  // Two taps share one request, so only one session is opened
+  const key = `${user._id}:${penaltyId}`
+  let task = checkoutInFlight.get(key)
+  if (!task) {
+    task = openPenaltyCheckout(user, penaltyId).finally(() => checkoutInFlight.delete(key))
+    checkoutInFlight.set(key, task)
+  }
+  return task as ReturnType<typeof openPenaltyCheckout>
+}
+
+const openPenaltyCheckout = async (user: IUser, penaltyId: string) => {
   const penalty = await Penalty.findById(penaltyId)
   if (!penalty) {
     throw new AppError(httpStatus.NOT_FOUND, 'Penalty record not found')
@@ -128,6 +141,18 @@ const createPenaltyCheckoutSession = async (user: IUser, penaltyId: string) => {
       httpStatus.BAD_REQUEST,
       `Penalty cannot be paid. Current status: ${penalty.status}`
     )
+  }
+
+  // Reuse the open session: a second link could be paid as well
+  if (penalty.stripeCheckoutSessionId) {
+    const earlier = await stripe.checkout.sessions.retrieve(penalty.stripeCheckoutSessionId)
+    if (earlier.status === 'complete') {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'This penalty has been paid. The status will update shortly.'
+      )
+    }
+    if (earlier.status === 'open') return checkoutResult(penalty, earlier)
   }
 
   // Create Stripe Checkout Session
@@ -170,17 +195,19 @@ const createPenaltyCheckoutSession = async (user: IUser, penaltyId: string) => {
   penalty.stripeCheckoutUrl = session.url || undefined
   await penalty.save()
 
-  return {
-    checkoutUrl: session.url,
-    sessionId: session.id,
-    penalty: {
-      ...penalty.toObject(),
-      timeframeTier: formatTimeframeTier(penalty.timeframeTier),
-      timeframeTierRaw: penalty.timeframeTier,
-      timeframeTierLabel: formatTimeframeTier(penalty.timeframeTier),
-    },
-  }
+  return checkoutResult(penalty, session)
 }
+
+const checkoutResult = (penalty: any, session: Stripe.Checkout.Session) => ({
+  checkoutUrl: session.url,
+  sessionId: session.id,
+  penalty: {
+    ...penalty.toObject(),
+    timeframeTier: formatTimeframeTier(penalty.timeframeTier),
+    timeframeTierRaw: penalty.timeframeTier,
+    timeframeTierLabel: formatTimeframeTier(penalty.timeframeTier),
+  },
+})
 
 /**
  * Admin waives an artist penalty
@@ -200,6 +227,15 @@ const waivePenalty = async (adminUser: IUser, penaltyId: string, reason?: string
   penalty.waivedBy = adminUser._id
   if (reason) penalty.reason = `${penalty.reason || ''} [Waived: ${reason}]`.trim()
   await penalty.save()
+
+  if (penalty.stripeCheckoutSessionId) {
+    try {
+      await stripe.checkout.sessions.expire(penalty.stripeCheckoutSessionId)
+    } catch (err: any) {
+      // Already expired or completed; a payment on a waived penalty is refunded by the webhook
+      logger.warn(`[Penalty] Could not expire checkout session: ${err?.message}`)
+    }
+  }
 
   // Check if artist has any remaining PENDING penalties
   const remainingPending = await Penalty.countDocuments({

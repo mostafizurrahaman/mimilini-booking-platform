@@ -156,6 +156,26 @@ const handlePaymentIntentSucceeded = async (paymentIntent: Stripe.PaymentIntent)
     )
     logger.info(`[Stripe Webhook] Initial 20% deposit confirmed for booking ${bookingNumber}`)
   } else if (txnType === PAYMENT_TRANSACTION_TYPE.BALANCE_80) {
+    // A late or retried event for a closed booking: give back money the cancel never counted
+    if (
+      booking.status === BOOKING_STATUS.CANCELLED ||
+      booking.status === BOOKING_STATUS.DECLINED
+    ) {
+      if (
+        booking.balancePayment.status !== PAYMENT_STAGE_STATUS.CAPTURED &&
+        booking.balancePayment.status !== PAYMENT_STAGE_STATUS.REFUNDED
+      ) {
+        await stripe.refunds.create(
+          { payment_intent: paymentIntent.id },
+          { idempotencyKey: `closed-balance-${paymentIntent.id}` }
+        )
+        logger.error(
+          `[Stripe Webhook] Refunded balance ${paymentIntent.id} paid for closed booking ${bookingNumber}`
+        )
+      }
+      return
+    }
+
     let stripeReceiptUrl: string | null = null
     if (paymentIntent.latest_charge) {
       const chargeId =
@@ -176,7 +196,9 @@ const handlePaymentIntentSucceeded = async (paymentIntent: Stripe.PaymentIntent)
     if (stripeReceiptUrl) {
       booking.balancePayment.stripeReceiptUrl = stripeReceiptUrl
     }
-    booking.status = BOOKING_STATUS.CONFIRMED
+    if (booking.status === BOOKING_STATUS.RESCHEDULED) {
+      booking.status = BOOKING_STATUS.CONFIRMED
+    }
     await booking.save()
 
     // Mark master customer invoice paid in full in Stripe
@@ -247,16 +269,43 @@ const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
     return
   }
 
-  if (booking.source === 'quote' && booking.status === BOOKING_STATUS.CANCELLED) return
-
   // Idempotent: If balance was already captured via app/card, ignore
-  if (booking.balancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
+  if (
+    booking.balancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED ||
+    booking.balancePayment?.status === PAYMENT_STAGE_STATUS.REFUNDED
+  ) {
     return
   }
 
   const rawPaymentIntent = (invoice as any).payment_intent
-  const paymentIntentId =
+  let paymentIntentId: string | null =
     typeof rawPaymentIntent === 'string' ? rawPaymentIntent : rawPaymentIntent?.id || null
+  if (!paymentIntentId) {
+    try {
+      const payments = await stripe.invoicePayments.list({ invoice: invoice.id as string })
+      const intent = payments.data.find((p) => p.payment?.payment_intent)?.payment.payment_intent
+      paymentIntentId = typeof intent === 'string' ? intent : intent?.id || null
+    } catch (err: any) {
+      logger.warn(`[Stripe Webhook] Could not read payments of invoice ${invoice.id}: ${err?.message}`)
+    }
+  }
+
+  // Money for a closed booking goes back; it never reopens the booking
+  if (
+    booking.status === BOOKING_STATUS.CANCELLED ||
+    booking.status === BOOKING_STATUS.DECLINED
+  ) {
+    if (paymentIntentId) {
+      await stripe.refunds.create(
+        { payment_intent: paymentIntentId },
+        { idempotencyKey: `closed-invoice-${invoice.id}` }
+      )
+    }
+    logger.error(
+      `[Stripe Webhook] Invoice ${invoice.id} was paid for closed booking ${booking.bookingNumber}: ${paymentIntentId ? 'refunded' : 'REFUND IT MANUALLY'}`
+    )
+    return
+  }
 
   booking.balancePayment.status = PAYMENT_STAGE_STATUS.CAPTURED
   booking.balancePayment.paidAt = new Date()
@@ -266,7 +315,9 @@ const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
   if (invoice.hosted_invoice_url) {
     booking.balancePayment.stripeReceiptUrl = invoice.hosted_invoice_url
   }
-  booking.status = BOOKING_STATUS.CONFIRMED
+  if (booking.status === BOOKING_STATUS.RESCHEDULED) {
+    booking.status = BOOKING_STATUS.CONFIRMED
+  }
   await booking.save()
 
   // Issue official RCTI for the artist
@@ -326,6 +377,17 @@ const handlePaymentIntentFailed = async (paymentIntent: Stripe.PaymentIntent) =>
   if (booking.source === 'quote' && metadata.source === 'quote') return
 
   if (txnType === PAYMENT_TRANSACTION_TYPE.INITIAL_20) {
+    // A later attempt may already have succeeded
+    if (booking.initialPayment.status === PAYMENT_STAGE_STATUS.CAPTURED) return
+
+    // Accept and confirm handle their own decline: the client keeps the 1-hour retry window,
+    // and the expiry job cancels and restores credit after it
+    const appOwnsRetry =
+      booking.status === BOOKING_STATUS.ACCEPTED ||
+      booking.status === BOOKING_STATUS.RESCHEDULED ||
+      (booking.status === BOOKING_STATUS.REQUESTED && !booking.isQuickBooking)
+    if (appOwnsRetry) return
+
     // Rollback wallet credit if used
     if (booking.platformCreditApplied > 0) {
       await walletServices.rollbackDebit(
@@ -364,11 +426,16 @@ const handlePaymentIntentFailed = async (paymentIntent: Stripe.PaymentIntent) =>
     )
     logger.warn(`[Stripe Webhook] Initial 20% payment failed for booking ${bookingNumber}`)
   } else if (txnType === PAYMENT_TRANSACTION_TYPE.BALANCE_80) {
-    booking.balancePayment.status = PAYMENT_STAGE_STATUS.FAILED
-    if (!booking.balancePayment.rectificationDeadline) {
+    if (booking.balancePayment.status === PAYMENT_STAGE_STATUS.CAPTURED) return
+
+    // Whoever started the charge sets the status: paying early and failing must change nothing
+    if (
+      booking.balancePayment.status === PAYMENT_STAGE_STATUS.FAILED &&
+      !booking.balancePayment.rectificationDeadline
+    ) {
       booking.balancePayment.rectificationDeadline = moment().add(2, 'hours').toDate()
+      await booking.save()
     }
-    await booking.save()
 
     await PaymentTransaction.findOneAndUpdate(
       {
@@ -386,9 +453,7 @@ const handlePaymentIntentFailed = async (paymentIntent: Stripe.PaymentIntent) =>
       }
     )
 
-    logger.error(
-      `[URGENT] 80% Balance payment failed for booking ${bookingNumber}. 1-hour rectification window granted until: ${booking.balancePayment.rectificationDeadline.toISOString()}`
-    )
+    logger.warn(`[Stripe Webhook] 80% balance charge failed for booking ${bookingNumber}`)
   }
 }
 
@@ -441,21 +506,20 @@ const handleChargeRefunded = async (charge: Stripe.Charge) => {
 
   const bookingNumber = charge.metadata?.bookingNumber
 
+  // A goodwill or partial refund changes nothing on the booking
+  if (!charge.refunded) {
+    logger.info(`[Stripe Webhook] Partial refund on charge ${charge.id}: booking left as it is`)
+    return
+  }
+
   // 1. Update PaymentTransaction to REFUNDED
-  const txn = await PaymentTransaction.findOneAndUpdate(
-    {
-      $or: [
-        ...(paymentIntentId ? [{ stripePaymentIntentId: paymentIntentId }] : []),
-        ...(bookingNumber ? [{ transactionId: new RegExp(bookingNumber) }] : []),
-      ],
-    },
-    {
-      $set: {
-        status: PAYMENT_STATUS.REFUNDED,
-      },
-    },
-    { new: true }
-  )
+  const txn = paymentIntentId
+    ? await PaymentTransaction.findOneAndUpdate(
+        { stripePaymentIntentId: paymentIntentId },
+        { $set: { status: PAYMENT_STATUS.REFUNDED } },
+        { new: true }
+      )
+    : null
 
   // 2. Find associated Booking
   const booking = await Booking.findOne({
@@ -484,8 +548,27 @@ const handleChargeRefunded = async (charge: Stripe.Charge) => {
     booking.balancePayment.status = PAYMENT_STAGE_STATUS.REFUNDED
   }
 
+  // A refunded duplicate charge, or one of two payments, does not cancel the booking
+  const stages = [booking.initialPayment, booking.balancePayment]
+  const knownIntents = stages.map((stage) => stage?.stripePaymentIntentId).filter(Boolean)
+  const isDuplicate = knownIntents.length > 0 && !knownIntents.includes(paymentIntentId || '')
+  const otherStagePaid = stages.some(
+    (stage) =>
+      stage?.status === PAYMENT_STAGE_STATUS.CAPTURED &&
+      (stage.amount || 0) > 0 &&
+      stage.stripePaymentIntentId !== paymentIntentId
+  )
+  const isAlreadyCancelled =
+    booking.status === BOOKING_STATUS.CANCELLED || booking.status === BOOKING_STATUS.DECLINED
+  if (isDuplicate || (otherStagePaid && !isAlreadyCancelled)) {
+    if (!isDuplicate) await booking.save()
+    logger.warn(
+      `[Stripe Webhook] Refund on booking ${booking.bookingNumber} covers only ${isDuplicate ? 'an extra charge' : 'one payment'}: not cancelled`
+    )
+    return
+  }
+
   // 4. Release promo code if not already released and booking wasn't already cancelled
-  const isAlreadyCancelled = booking.status === BOOKING_STATUS.CANCELLED
   const customerId = (booking.customer as any)?._id || booking.customer
 
   if (booking.promoCode && !isAlreadyCancelled) {
@@ -503,6 +586,7 @@ const handleChargeRefunded = async (charge: Stripe.Charge) => {
     const alreadyRestored = await WalletLedger.findOne({
       booking: (booking as any)._id,
       source: WALLET_SOURCE.BOOKING_ROLLBACK,
+      description: { $not: /payment failed/i },
     })
     if (!alreadyRestored) {
       await walletServices.creditUserWallet({
@@ -618,6 +702,15 @@ const handleCheckoutSessionCompleted = async (session: Stripe.Checkout.Session) 
     if (!penaltyId || !artistId) return
 
     const penalty = await Penalty.findById(penaltyId)
+    if (penalty?.status === PENALTY_STATUS.WAIVED && session.payment_intent) {
+      const intent = session.payment_intent
+      await stripe.refunds.create(
+        { payment_intent: typeof intent === 'string' ? intent : intent.id },
+        { idempotencyKey: `waived-penalty-${session.id}` }
+      )
+      logger.warn(`[Stripe Webhook] Refunded payment for waived penalty ${penaltyId}`)
+      return
+    }
     if (penalty && penalty.status === PENALTY_STATUS.PENDING) {
       penalty.status = PENALTY_STATUS.PAID
       penalty.paidAt = new Date()

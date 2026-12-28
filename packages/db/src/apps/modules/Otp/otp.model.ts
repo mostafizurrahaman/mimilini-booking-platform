@@ -1,6 +1,6 @@
 import { model, Schema } from 'mongoose'
 import type { IOtp, IOtpDocument, IOtpModel, IOtpType } from './otp.interface'
-import { otpTypeValues } from './otp.constant'
+import { OTP_MAX_ATTEMPTS, otpTypeValues } from './otp.constant'
 
 const otpSchema = new Schema<IOtp, IOtpModel>(
   {
@@ -16,6 +16,10 @@ const otpSchema = new Schema<IOtp, IOtpModel>(
     expiresAt: {
       type: Date,
       required: true,
+    },
+    attempts: {
+      type: Number,
+      default: 0,
     },
     type: {
       type: String,
@@ -41,17 +45,27 @@ otpSchema.statics.findValidOtp = function (
 }
 
 //  3. verifyAndConsumeOtp:
-otpSchema.statics.verifyAndConsumeOtp = function (
+otpSchema.statics.verifyAndConsumeOtp = async function (
   user: string,
   type: IOtpType,
   otp: string
 ): Promise<IOtpDocument | null> {
-  return this.findOneAndDelete({
-    user,
-    type,
-    otp,
-    expiresAt: { $gt: new Date() },
-  })
+  // Count the guess before comparing, atomically, so parallel requests cannot exceed the cap.
+  // timestamps: false keeps updatedAt as "last sent", which the resend cooldown reads.
+  const current = await this.findOneAndUpdate(
+    {
+      user,
+      type,
+      expiresAt: { $gt: new Date() },
+      attempts: { $not: { $gte: OTP_MAX_ATTEMPTS } },
+    },
+    { $inc: { attempts: 1 } },
+    { new: true, timestamps: false }
+  )
+
+  if (!current || current.otp !== otp) return null
+
+  return this.findOneAndDelete({ _id: current._id, otp })
 }
 
 otpSchema.index({ user: 1, type: 1 }, { unique: true })

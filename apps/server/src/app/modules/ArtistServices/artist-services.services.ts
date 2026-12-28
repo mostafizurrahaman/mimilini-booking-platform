@@ -38,7 +38,7 @@ const createArtistServices = async (user: IUserDoc, payload: TCreateArtistServic
   const slug = getSlug(name)
 
   // Check is slug already exists:
-  const duplicateSlug = await ArtistServices.findOneAndDelete({
+  const duplicateSlug = await ArtistServices.findOne({
     artist: user?._id,
     category: existingCategory._id,
     slug,
@@ -73,6 +73,10 @@ const updateArtistServices = async (
   const service = await ArtistServices.findById(id)
   if (!service) {
     throw new AppError(httpStatus.NOT_FOUND, 'Service not found.')
+  }
+
+  if (user._id?.toString() !== service.artist?.toString()) {
+    throw new AppError(httpStatus.FORBIDDEN, `This service doesn't belong to your account.`)
   }
 
   let category = service.category
@@ -340,8 +344,9 @@ const getArtistServicesById = async (id: string) => {
   return result
 }
 
-const deleteArtistServicesById = async (id: string) => {
-  const result = await ArtistServices.findOneAndDelete({ _id: id })
+const deleteArtistServicesById = async (user: IUserDoc, id: string) => {
+  // Scoped to the owner: someone else's service is reported as not found
+  const result = await ArtistServices.findOneAndDelete({ _id: id, artist: user._id })
 
   if (!result) {
     throw new AppError(httpStatus.NOT_FOUND, 'ArtistServices not found')

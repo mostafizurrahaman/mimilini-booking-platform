@@ -8,6 +8,7 @@ import {
   BOOKING_TIMELINE_MILESTONE,
   NOTIFICATION_TYPE,
   PaymentTransaction,
+  User,
   PAYMENT_GATEWAY,
   PAYMENT_STAGE_STATUS,
   PAYMENT_STATUS,
@@ -22,6 +23,39 @@ import { emitBookingStatusUpdate } from '../modules/Chat/chat.socket'
 import { bookingServices } from '../modules/Booking/booking.services'
 import { notificationServices } from '../modules/Notification/notification.services'
 import { round2 } from '../modules/Booking/booking.utils'
+
+/** The server can stop after charging and before saving the acceptance. */
+const refundUnrecordedQuoteCharge = async (booking: any) => {
+  try {
+    const customer = await User.findById(booking.customer).select('stripeCustomerId')
+    if (!customer?.stripeCustomerId) return
+
+    const intents = await stripe.paymentIntents.list({
+      customer: customer.stripeCustomerId,
+      limit: 100,
+    })
+    for (const intent of intents.data) {
+      if (
+        intent.status !== 'succeeded' ||
+        intent.metadata?.source !== 'quote' ||
+        intent.metadata?.bookingId !== String(booking._id)
+      ) {
+        continue
+      }
+      await stripe.refunds.create(
+        { payment_intent: intent.id },
+        { idempotencyKey: `quote-stray-${intent.id}` }
+      )
+      logger.error(
+        `[Quote Expiry] Refunded unrecorded charge ${intent.id} on #${booking.bookingNumber}`
+      )
+    }
+  } catch (err: any) {
+    logger.error(
+      `[Quote Expiry] Could not check #${booking.bookingNumber} for an unrecorded charge: ${err?.message}`
+    )
+  }
+}
 
 /**
  * Expire Quotes Job (frees the held slot):
@@ -79,6 +113,8 @@ export const processExpiredQuotes = async () => {
         { new: true }
       )
       if (!expired) continue
+
+      await refundUnrecordedQuoteCharge(booking)
 
       logger.info(`[Cron: Expire Quotes] #${expired.bookingNumber}: ${reason}`)
 

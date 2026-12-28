@@ -6,8 +6,13 @@ import dotenv from 'dotenv'
 
 dotenv.config({ path: path.resolve(__dirname, '../apps/server/.env.development') })
 
-const DB_URL = process.env.DATABASE_URL || 'mongodb+srv://devmostafiz04_db_user:qq7b36kKKfj3E7KG@cluster0.qii6fpb.mongodb.net/mimilini_booking_platform'
-const JWT_SECRET = process.env.ACCESS_TOKEN_SECRET || 'secretsecretsecretsecretsecretsecretsecretsecret'
+const DB_URL = process.env.DATABASE_URL as string
+const JWT_SECRET = process.env.ACCESS_TOKEN_SECRET as string
+
+if (!DB_URL || !JWT_SECRET) {
+  console.error('Set DATABASE_URL and ACCESS_TOKEN_SECRET before running this script.')
+  process.exit(1)
+}
 
 async function run() {
   await mongoose.connect(DB_URL)

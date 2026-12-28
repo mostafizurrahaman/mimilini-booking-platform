@@ -35,6 +35,7 @@ import moment from 'moment-timezone'
 import { stripe } from '@app/libs/stripe'
 import configs from '@app/configs'
 import { logger } from '@app/libs/logger'
+import { transferArtistPayout } from '@app/libs/artist-payout'
 import { walletServices } from '../Wallet/wallet.services'
 import { notificationServices } from '../Notification/notification.services'
 import { emitBookingStatusUpdate } from '../Chat/chat.socket'
@@ -136,16 +137,12 @@ const payArtistShare = async (booking: any, amount: number) => {
   const account = await Account.findOne({ user: idOf(booking.artist) })
   if (account?.account) {
     try {
-      const transfer = await stripe.transfers.create(
-        {
-          amount: Math.round(amount * 100),
-          currency: 'aud',
-          destination: account.account,
-          transfer_group: booking.bookingGroupId || `GRP-${booking.bookingNumber}`,
-          metadata: { bookingId: booking._id.toString(), type: 'LATE_CANCELLATION_ARTIST_SHARE' },
-        },
-        { idempotencyKey: `quote-late-cancel-${booking._id}` }
-      )
+      const transfer = await transferArtistPayout({
+        txnId,
+        bookingId: booking._id.toString(),
+        amount,
+        destination: account.account,
+      })
       transferId = transfer.id
       done = true
     } catch (err: any) {
@@ -201,6 +198,7 @@ const creditCustomer = async (booking: any, amount: number, description: string)
     const restored = await WalletLedger.findOne({
       booking: booking._id,
       source: WALLET_SOURCE.BOOKING_ROLLBACK,
+      description: { $not: /payment failed/i },
     })
     if (!restored) {
       await walletServices.creditUserWallet({

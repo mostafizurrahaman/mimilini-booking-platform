@@ -15,6 +15,8 @@ import {
   Category,
   PaymentMethod,
   PaymentTransaction,
+  WalletLedger,
+  WALLET_SOURCE,
   PAYMENT_STATUS,
   PlatformSettings,
   Review,
@@ -532,6 +534,82 @@ const TRANSACTION_LABELS: Record<string, string> = {
 }
 
 /**
+ * Refunds tab: card refunds are PaymentTransaction rows, wallet refunds only exist in the
+ * wallet ledger (one row per booking here).
+ */
+const getRefundReportRows = async (
+  searchTerm: string | undefined,
+  skip: number,
+  limit: number
+): Promise<[any[], number]> => {
+  const [result] = await PaymentTransaction.aggregate([
+    // ADVANCE-REVERSAL is money taken back from a professional, not a client refund
+    { $match: { status: PAYMENT_STATUS.REFUNDED, transactionId: { $not: /-ADVANCE-REVERSAL$/ } } },
+    {
+      $unionWith: {
+        coll: WalletLedger.collection.name,
+        pipeline: [
+          {
+            $match: {
+              booking: { $ne: null },
+              $or: [
+                { source: WALLET_SOURCE.CANCELLATION_CREDIT },
+                {
+                  source: WALLET_SOURCE.BOOKING_ROLLBACK,
+                  description: { $not: /payment failed|unused platform credit/i },
+                },
+              ],
+            },
+          },
+          {
+            $group: {
+              _id: '$booking',
+              amount: { $sum: '$amount' },
+              createdAt: { $max: '$createdAt' },
+              user: { $first: '$user' },
+            },
+          },
+          {
+            $lookup: {
+              from: Booking.collection.name,
+              localField: '_id',
+              foreignField: '_id',
+              as: 'booking',
+            },
+          },
+          { $unwind: '$booking' },
+          {
+            $project: {
+              transactionId: { $concat: ['TXN-', '$booking.bookingNumber', '-WALLET-REFUND'] },
+              type: { $literal: 'REFUND' },
+              status: { $literal: PAYMENT_STATUS.REFUNDED },
+              currency: { $literal: 'AUD' },
+              amount: { $round: ['$amount', 2] },
+              createdAt: 1,
+              user: 1,
+              artist: '$booking.artist',
+            },
+          },
+        ],
+      },
+    },
+    ...(searchTerm ? [{ $match: { transactionId: { $regex: searchTerm, $options: 'i' } } }] : []),
+    {
+      $facet: {
+        rows: [{ $sort: { createdAt: -1 } }, { $skip: skip }, { $limit: limit }],
+        total: [{ $count: 'count' }],
+      },
+    },
+  ])
+
+  const rows = await PaymentTransaction.populate(result?.rows || [], [
+    { path: 'user', select: 'name' },
+    { path: 'artist', select: 'name' },
+  ])
+  return [rows as unknown as any[], result?.total[0]?.count || 0]
+}
+
+/**
  * 3. Admin Financial Management (Figma Admin/9.png)
  */
 const getAdminFinanceOverview = async (query: {
@@ -617,9 +695,7 @@ const getAdminFinanceOverview = async (query: {
 
   // Payment Reports Table (Tab-based)
   const filterCond: Record<string, unknown> = {}
-  if (query.tab === 'refunds') {
-    filterCond.status = PAYMENT_STATUS.REFUNDED
-  } else if (query.tab === 'failed') {
+  if (query.tab === 'failed') {
     filterCond.status = PAYMENT_STATUS.FAILED
   } else if (query.tab === 'booking_payments') {
     filterCond.type = { $in: ['INITIAL_20', 'BALANCE_80', 'FULL_100'] }
@@ -638,18 +714,21 @@ const getAdminFinanceOverview = async (query: {
     filterCond.$and = [{ transactionId: { $regex: query.searchTerm.trim(), $options: 'i' } }]
   }
 
-  const [transactions, totalTxns] = await Promise.all([
-    PaymentTransaction.find(filterCond)
-      .populate('user', 'name')
-      .populate('artist', 'name')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .lean(),
-    PaymentTransaction.countDocuments(filterCond),
-  ])
+  const [transactions, totalTxns] =
+    query.tab === 'refunds'
+      ? await getRefundReportRows(query.searchTerm?.trim(), skip, limit)
+      : await Promise.all([
+          PaymentTransaction.find(filterCond)
+            .populate('user', 'name')
+            .populate('artist', 'name')
+            .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(),
+          PaymentTransaction.countDocuments(filterCond),
+        ])
 
-  const reportRows = transactions.map((t) => ({
+  const reportRows = transactions.map((t: any) => ({
     transactionId: t.transactionId,
     type: TRANSACTION_LABELS[t.type] || 'Booking Payment',
     customerArtist: `${(t.user as any)?.name || 'Client'} / ${(t.artist as any)?.name || 'Professional'}`,

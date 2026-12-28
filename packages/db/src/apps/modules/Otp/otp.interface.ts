@@ -7,6 +7,7 @@ export interface IOtp {
   user: Types.ObjectId
   otp: string
   expiresAt: Date
+  attempts: number
   createdAt: Date
   type: IOtpType
   updatedAt: Date

@@ -1,3 +1,4 @@
+import { isBookingPaidInFull } from './booking.utils'
 import PDFDocument from 'pdfkit'
 import { uploadBufferToS3 } from 'packages/media-hub/src'
 import { Booking, ArtistProfile } from '@repo/db'
@@ -774,7 +775,7 @@ export const generateAndSaveBookingCustomPdf = async (bookingId: string) => {
       })
     }
 
-    const isPaidInFull = booking.balancePayment?.status === 'captured'
+    const isPaidInFull = isBookingPaidInFull(booking)
     const isDepositPaid = booking.initialPayment?.status === 'captured'
 
     let statusText = 'UNPAID / PENDING CONFIRMATION'

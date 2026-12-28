@@ -1,4 +1,6 @@
+import { withArtistLock } from '@app/libs/artist-lock'
 import {
+  AuthRoles,
   Availability,
   availabilitySearchableFields,
   Booking,
@@ -23,13 +25,54 @@ import { HOLDS_SLOT_FILTER } from '@repo/db'
 import { getArtistTimezone, getServiceTimezone } from '@app/libs/timezone'
 import { toArtistClock } from '@app/libs/booking-overlap'
 import {
+  findBlockedDateBookingConflict,
   findScheduleUpdateBookingConflict,
   getBreakTimesValidationError,
   normalizeBreakTimes,
   normalizeWorkingDay,
 } from './availability.utils'
 
-const createAvailability = async (user: IUser, payload: TCreateAvailabilityPayloadType) => {
+/** Upcoming bookings that still hold a slot, in the artist's wall clock. */
+const findUpcomingBookings = async (artistId: any, artistTimezone: string) => {
+  const bookings = await Booking.find({
+    artist: artistId,
+    ...HOLDS_SLOT_FILTER,
+    bookingDate: {
+      $gte: moment.tz(artistTimezone).startOf('day').subtract(1, 'day').toDate(),
+    },
+    status: {
+      $nin: [
+        BOOKING_STATUS.CANCELLED,
+        BOOKING_STATUS.DECLINED,
+        BOOKING_STATUS.COMPLETED,
+        BOOKING_STATUS.NO_SHOW,
+      ],
+    },
+  })
+    .select('bookingNumber bookingDate startTime endTime timezone')
+    .lean()
+
+  return toArtistClock(bookings, artistTimezone)
+}
+
+/** Rejects blocking a day (vacation or blocked date) that still has a booking. */
+const assertNoBookingsOnDates = async (artistId: any, isBlocked: (dateStr: string) => boolean) => {
+  const artistTimezone = await getArtistTimezone(artistId)
+  const conflictMessage = findBlockedDateBookingConflict(
+    await findUpcomingBookings(artistId, artistTimezone),
+    isBlocked,
+    artistTimezone
+  )
+
+  if (conflictMessage) {
+    throw new AppError(httpStatus.CONFLICT, conflictMessage)
+  }
+}
+
+const createAvailability = (user: IUser, payload: TCreateAvailabilityPayloadType) =>
+  withArtistLock(String(user._id), () => createAvailabilityUnlocked(user, payload))
+
+const createAvailabilityUnlocked = async (user: IUser, payload: TCreateAvailabilityPayloadType) => {
   const {
     timezone,
 
@@ -101,6 +144,12 @@ const createAvailability = async (user: IUser, payload: TCreateAvailabilityPaylo
     })
   ) as IWeeklySchedule
 
+  if (isVacationEnabled) {
+    const from = moment.tz(vacationStartDate, timezone).format('YYYY-MM-DD')
+    const to = moment.tz(vacationEndDate, timezone).format('YYYY-MM-DD')
+    await assertNoBookingsOnDates(user?._id, (date) => date >= from && date <= to)
+  }
+
   const result = await Availability.create({
     user: user?._id,
     timezone,
@@ -120,7 +169,10 @@ const createAvailability = async (user: IUser, payload: TCreateAvailabilityPaylo
   return result
 }
 
-const updateAvailability = async (user: IUser, payload: TUpdateAvailabilityPayloadType) => {
+const updateAvailability = (user: IUser, payload: TUpdateAvailabilityPayloadType) =>
+  withArtistLock(String(user._id), () => updateAvailabilityUnlocked(user, payload))
+
+const updateAvailabilityUnlocked = async (user: IUser, payload: TUpdateAvailabilityPayloadType) => {
   const existingScheduled = await Availability.findOne({ user: user?._id })
 
   if (!existingScheduled) {
@@ -208,32 +260,11 @@ const updateAvailability = async (user: IUser, payload: TUpdateAvailabilityPaylo
 
     // Prevent schedule reductions/breaks that conflict with active upcoming bookings
     const artistTimezone = await getArtistTimezone(user?._id)
-    const queryFromDate = moment
-      .tz(artistTimezone)
-      .startOf('day')
-      .subtract(1, 'day')
-      .toDate()
-
-    const activeBookings = await Booking.find({
-      artist: user?._id,
-      ...HOLDS_SLOT_FILTER,
-      bookingDate: { $gte: queryFromDate },
-      status: {
-        $nin: [
-          BOOKING_STATUS.CANCELLED,
-          BOOKING_STATUS.DECLINED,
-          BOOKING_STATUS.COMPLETED,
-          BOOKING_STATUS.NO_SHOW,
-        ],
-      },
-    })
-      .select('bookingNumber bookingDate startTime endTime timezone')
-      .lean()
 
     const conflictMessage = findScheduleUpdateBookingConflict(
       existingWeeklySchedule,
       proposedDays,
-      toArtistClock(activeBookings, artistTimezone),
+      await findUpcomingBookings(user?._id, artistTimezone),
       artistTimezone
     )
 
@@ -266,6 +297,25 @@ const updateAvailability = async (user: IUser, payload: TUpdateAvailabilityPaylo
       throw new AppError(
         httpStatus.BAD_REQUEST,
         'Vacation end date must be after vacation start date.'
+      )
+    }
+
+    // Only days that were not already on vacation are checked, so saving other
+    // settings is not rejected because of an older booking.
+    const toDay = (value: any) =>
+      moment.tz(value, existingScheduled.timezone).format('YYYY-MM-DD')
+    const from = vStDate.format('YYYY-MM-DD')
+    const to = vEdDate.format('YYYY-MM-DD')
+    const { isVacationEnabled: wasEnabled, vacationStartDate: oldStart } = existingScheduled
+    const oldEnd = existingScheduled.vacationEndDate
+    const oldFrom = wasEnabled && oldStart ? toDay(oldStart) : null
+    const oldTo = wasEnabled && oldEnd ? toDay(oldEnd) : null
+
+    if (from !== oldFrom || to !== oldTo) {
+      await assertNoBookingsOnDates(
+        user?._id,
+        (date) =>
+          date >= from && date <= to && !(oldFrom && oldTo && date >= oldFrom && date <= oldTo)
       )
     }
 
@@ -365,14 +415,20 @@ const getAvailabilityByUserId = async (user: IUser) => {
   return result
 }
 
-const deleteAvailabilityById = async (id: string) => {
-  const result = await Availability.findOneAndDelete({ _id: id })
+const deleteAvailabilityById = async (user: IUser, id: string) => {
+  const existing = await Availability.findById(id)
 
-  if (!result) {
+  if (!existing) {
     throw new AppError(httpStatus.NOT_FOUND, 'Availability not found')
   }
 
-  return result
+  if (user.role === AuthRoles.ARTIST && String(existing.user) !== String(user._id)) {
+    throw new AppError(httpStatus.FORBIDDEN, 'You cannot delete another professional schedule')
+  }
+
+  await existing.deleteOne()
+
+  return existing
 }
 
 const CALENDAR_LEGEND = [
@@ -930,4 +986,5 @@ export const availabilityServices = {
   deleteAvailabilityById,
   getArtistAvailableDaysInMonth,
   getArtistAvailableSlotsForDate,
+  assertNoBookingsOnDates,
 }

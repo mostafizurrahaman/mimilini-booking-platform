@@ -47,6 +47,9 @@ export const round2 = (num: number): number => {
   return Math.round((num + Number.EPSILON) * 100) / 100
 }
 
+/** Stripe refuses an AUD charge below this. */
+export const STRIPE_MIN_CHARGE_AUD = 0.5
+
 export const calculateBookingBreakdown = (
   params: ICalculateBookingBreakdownParams
 ): IBookingFinancialBreakdown => {
@@ -97,13 +100,29 @@ export const calculateBookingBreakdown = (
   }
 
   // 4. Final Card Amount Payable
-  const totalBookingPrice = round2(Math.max(0, amountAfterDiscount - platformCreditApplied))
+  let totalBookingPrice = round2(Math.max(0, amountAfterDiscount - platformCreditApplied))
+
+  // Card part too small for Stripe: use a little less wallet credit
+  if (totalBookingPrice > 0 && totalBookingPrice < STRIPE_MIN_CHARGE_AUD) {
+    const shortfall = round2(STRIPE_MIN_CHARGE_AUD - totalBookingPrice)
+    if (platformCreditApplied >= shortfall) {
+      platformCreditApplied = round2(platformCreditApplied - shortfall)
+      totalBookingPrice = STRIPE_MIN_CHARGE_AUD
+    }
+  }
 
   // 5. 20% Initial Deposit & 80% Balance Split
   let initialDepositAmount = 0
   let balanceDueAmount = 0
   if (totalBookingPrice > 0) {
-    initialDepositAmount = round2(totalBookingPrice * 0.2)
+    initialDepositAmount = Math.max(
+      round2(totalBookingPrice * 0.2),
+      Math.min(STRIPE_MIN_CHARGE_AUD, totalBookingPrice)
+    )
+    // A balance Stripe could not charge later is taken up front
+    if (round2(totalBookingPrice - initialDepositAmount) < STRIPE_MIN_CHARGE_AUD) {
+      initialDepositAmount = totalBookingPrice
+    }
     balanceDueAmount = round2(totalBookingPrice - initialDepositAmount)
   }
 
@@ -153,6 +172,50 @@ export const calculateBookingBreakdown = (
     artistNetPayout,
   }
 }
+
+/**
+ * Late cancel (< 24h) of a fully paid normal booking. Wallet credit counts as money paid,
+ * so it is not restored separately: the client gets 50% of the professional's payout,
+ * never more than what was paid on top of the deposit.
+ */
+export const calculateLateCancelSplit = (booking: {
+  initialPayment?: any
+  balancePayment?: any
+  platformCreditApplied?: number
+  artistNetPayout?: number
+}) => {
+  // A 100% promo marks both stages 'captured' with nothing collected: nothing to split
+  const collected =
+    (booking.initialPayment?.amount || 0) +
+    (booking.balancePayment?.amount || 0) +
+    (booking.platformCreditApplied || 0)
+  const isFullyPaid =
+    booking.initialPayment?.status === 'captured' &&
+    booking.balancePayment?.status === 'captured' &&
+    collected > 0
+  const paidBeyondDeposit = round2(
+    (booking.balancePayment?.amount || 0) + (booking.platformCreditApplied || 0)
+  )
+  const payout = booking.artistNetPayout || 0
+  const half = round2(payout * 0.5)
+
+  return {
+    isFullyPaid,
+    customerCredit: Math.min(half, paidBeyondDeposit),
+    artistShare: round2(payout - half),
+  }
+}
+
+/**
+ * A tiny card part leaves a zero balance that counts as 'captured' before anything is charged,
+ * so the deposit must have gone through too (or there was nothing left to pay by card).
+ */
+export const isBookingPaidInFull = (booking: {
+  initialPayment?: any
+  balancePayment?: any
+}): boolean =>
+  booking.balancePayment?.status === 'captured' &&
+  (booking.initialPayment?.status === 'captured' || !booking.initialPayment?.amount)
 
 // ==================== QUOTE BOOKINGS (20% now, 80% seven days before) ====================
 
@@ -578,9 +641,9 @@ export const resolveCancellationNoticeTexts = (
     customerNotice = `You are cancelling more than 24 hours before your appointment. In accordance with our cancellation policy, you will receive $${refundCredit} AUD as Platform Credit (your total paid $${totalPaid} AUD minus $${totalStripeFee} AUD payment processing fee), valid for 12 months.`
   } else {
     // Late cancellation (< 24h)
-    if (isBalancePaid) {
-      const baseNetPayout = booking.artistNetPayout || 0
-      const customerCreditAmount = round2(baseNetPayout * 0.5)
+    const lateSplit = calculateLateCancelSplit(booking)
+    if (lateSplit.isFullyPaid) {
+      const customerCreditAmount = lateSplit.customerCredit
       customerNotice = `You are cancelling within 24 hours of your appointment. Under our late cancellation policy, your initial 20% deposit ($${depositAmount} AUD) is forfeited, and you will receive 50% of the professional service share ($${customerCreditAmount} AUD) as Platform Credit in your wallet.`
     } else {
       customerNotice = `You are cancelling within 24 hours of your appointment. Under our late cancellation policy, your initial 20% deposit payment ($${depositAmount} AUD) is non-refundable and will be forfeited.`

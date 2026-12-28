@@ -1,6 +1,12 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert'
-import { calculateQuoteBreakdown, calculateQuoteCancellation, isQuoteLate } from '../booking.utils'
+import {
+  calculateBookingBreakdown,
+  calculateLateCancelSplit,
+  calculateQuoteBreakdown,
+  calculateQuoteCancellation,
+  isQuoteLate,
+} from '../booking.utils'
 
 describe('calculateQuoteBreakdown (20% now, 80% later, 30% advance out of the 80%)', () => {
   it('matches the rules doc example: $1,000', () => {
@@ -66,5 +72,50 @@ describe('calculateQuoteCancellation (docs/Quote-Cancellation-Rules.md)', () => 
 
   it('professional no-show: customer gets the full amount', () => {
     assert.deepStrictEqual(run('artist_no_show', true, 800), [1000, 0, 0])
+  })
+})
+
+describe('card minimum and late cancel', () => {
+  const pay = (credit: number) =>
+    calculateBookingBreakdown({
+      servicePrice: 100,
+      travelFee: 10,
+      usePlatformCredit: true,
+      availableWalletCredit: credit,
+    })
+
+  it('a card part under the deposit minimum is charged up front', () => {
+    const b = pay(108.18) // card part 1.82
+    assert.strictEqual(b.initialDepositAmount, 0.5)
+    assert.strictEqual(b.balanceDueAmount, 1.32)
+
+    const small = pay(109.2) // card part 0.80
+    assert.strictEqual(small.initialDepositAmount, 0.8)
+    assert.strictEqual(small.balanceDueAmount, 0)
+  })
+
+  it('less credit is used when the card part is under 0.50', () => {
+    const b = pay(109.8) // would leave 0.20
+    assert.strictEqual(b.platformCreditApplied, 109.5)
+    assert.strictEqual(b.initialDepositAmount, 0.5)
+  })
+
+  const booking = (deposit: number, balance: number, credit: number) => ({
+    initialPayment: { status: 'captured', amount: deposit },
+    balancePayment: { status: 'captured', amount: balance },
+    platformCreditApplied: credit,
+    artistNetPayout: 87.54,
+  })
+
+  it('late cancel pays nobody when nothing was collected', () => {
+    assert.strictEqual(calculateLateCancelSplit(booking(0, 0, 0)).isFullyPaid, false)
+  })
+
+  it('late cancel never returns more than was paid', () => {
+    const split = calculateLateCancelSplit(booking(2.36, 9.46, 98.18))
+    assert.strictEqual(split.customerCredit, 43.77)
+    assert.strictEqual(split.artistShare, 43.77)
+    // heavy promo: capped at what was paid beyond the deposit
+    assert.strictEqual(calculateLateCancelSplit(booking(2, 8, 0)).customerCredit, 8)
   })
 })

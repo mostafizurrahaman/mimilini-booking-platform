@@ -13,6 +13,9 @@ import {
   WALLET_SOURCE,
 } from '@repo/db'
 import { logger } from '@app/libs/logger'
+import { chargeBalanceOnce } from '@app/libs/balance-charge'
+import { acquireBookingLock } from '@app/libs/booking-lock'
+import { transferArtistPayout } from '@app/libs/artist-payout'
 import { stripe } from '@app/libs/stripe'
 import { emitBookingStatusUpdate } from '../modules/Chat/chat.socket'
 import { bookingServices } from '../modules/Booking/booking.services'
@@ -39,6 +42,8 @@ export const process24HourBalancePayments = async () => {
 
     const pendingBookings = await Booking.find({
       status: { $in: [BOOKING_STATUS.CONFIRMED, BOOKING_STATUS.RESCHEDULED] },
+      // Never take the 80% from a booking whose deposit was never paid
+      'initialPayment.status': PAYMENT_STAGE_STATUS.CAPTURED,
       $or: [
         { 'balancePayment.status': PAYMENT_STAGE_STATUS.PENDING },
         // Recover any zombie processing bookings if a process crashed more than 10 mins ago
@@ -65,10 +70,14 @@ export const process24HourBalancePayments = async () => {
     )
 
     for (const rawBooking of pendingBookings) {
+      // Wait for a cancel or manual payment on this booking to finish first
+      const release = await acquireBookingLock(String(rawBooking._id))
+      try {
       // 🔒 Atomic Lock: ensure only one cluster/instance processes this booking
       const booking = await Booking.findOneAndUpdate(
         {
           _id: rawBooking._id,
+          status: { $in: [BOOKING_STATUS.CONFIRMED, BOOKING_STATUS.RESCHEDULED] },
           $or: [
             { 'balancePayment.status': PAYMENT_STAGE_STATUS.PENDING },
             {
@@ -125,7 +134,7 @@ export const process24HourBalancePayments = async () => {
           piParams.customer = booking.stripeCustomerId
         }
 
-        const paymentIntent = await stripe.paymentIntents.create(piParams, {
+        const paymentIntent = await chargeBalanceOnce(piParams, {
           idempotencyKey: `auto_balance_${booking.bookingNumber}`,
         })
 
@@ -148,8 +157,12 @@ export const process24HourBalancePayments = async () => {
           booking.balancePayment.paidAt = new Date()
           booking.balancePayment.stripePaymentIntentId = paymentIntent.id
           booking.balancePayment.stripeReceiptUrl = stripeReceiptUrl
-          booking.status = BOOKING_STATUS.CONFIRMED
           await booking.save()
+          // Only a rescheduled booking moves back to confirmed: never revive a cancelled one
+          await Booking.updateOne(
+            { _id: booking._id, status: BOOKING_STATUS.RESCHEDULED },
+            { $set: { status: BOOKING_STATUS.CONFIRMED } }
+          )
 
           // Mark customer invoice paid in full in Stripe
           if (booking.stripeInvoiceId) {
@@ -250,6 +263,13 @@ export const process24HourBalancePayments = async () => {
           )
         }
       } catch (chargeErr: any) {
+        // The money was taken: whatever failed afterwards, this is not a failed payment
+        if (booking.balancePayment.status === PAYMENT_STAGE_STATUS.CAPTURED) {
+          logger.error(
+            `[Cron: 24h Balance Auto-Charge] Charged ${booking.bookingNumber}, but a later step failed: ${chargeErr?.message}`
+          )
+          continue
+        }
         booking.balancePayment.status = PAYMENT_STAGE_STATUS.FAILED
         booking.balancePayment.rectificationDeadline = moment().add(2, 'hours').toDate()
         await booking.save()
@@ -303,6 +323,9 @@ export const process24HourBalancePayments = async () => {
         logger.error(
           `[Cron: URGENT 24h Non-Payment Notice] Booking ${booking.bookingNumber} auto-charge failed (${chargeErr?.message}). 2-hour rectification window open until ${booking.balancePayment.rectificationDeadline.toISOString()}. Non-payment will cancel booking and refund deposit minus Platform processing fee.`
         )
+      }
+      } finally {
+        release()
       }
     }
   } catch (err: any) {
@@ -392,6 +415,13 @@ export const processExpiredRectificationCancellations = async () => {
       await Booking.updateOne(
         { _id: booking._id },
         { $set: { platformCreditIssued: refundCreditAmount } }
+      )
+
+      // The hosted invoice link must stop working once the slot is released
+      await bookingServices.voidOrCreditNoteInvoice(booking.stripeInvoiceId, booking.bookingNumber)
+      await bookingServices.voidOrCreditNoteInvoice(
+        booking.artistStripeInvoiceId,
+        booking.bookingNumber
       )
 
       await bookingServices.recordBookingHistory({
@@ -511,6 +541,10 @@ export const processExpiredInitialPaymentBookings = async () => {
           bookingGroupId: booking.bookingGroupId,
           description: `Booking #${booking.bookingNumber} auto-cancelled (unpaid within 1 hour) - platform credit restored`,
         })
+      }
+
+      if (booking.promoCode) {
+        await PromoCodeUsage.deleteOne({ promoCode: booking.promoCode, user: booking.customer })
       }
 
       await bookingServices.recordBookingHistory({
@@ -924,6 +958,15 @@ export const processPendingArtistPayouts = async () => {
         continue
       }
 
+      // A no-show payout stays blocked until the client's balance has been collected
+      if (txn.transactionId.endsWith('-NO-SHOW-PAYOUT')) {
+        const noShow = await Booking.findById(txn.booking).select('balancePayment')
+        const balance = noShow?.balancePayment
+        const settled =
+          (balance?.amount || 0) === 0 || balance?.status === PAYMENT_STAGE_STATUS.CAPTURED
+        if (!settled) continue
+      }
+
       if (!txn.artist) continue
       const artistAccount = await Account.findOne({ user: txn.artist })
       if (!artistAccount?.account) continue
@@ -938,16 +981,11 @@ export const processPendingArtistPayouts = async () => {
         })
         if (!freshTxn) continue
 
-        const transfer = await stripe.transfers.create({
-          amount: amountCents,
-          currency: 'aud',
+        const transfer = await transferArtistPayout({
+          txnId: freshTxn.transactionId,
+          bookingId: freshTxn.booking?.toString() || '',
+          amount: freshTxn.artistNetShare,
           destination: artistAccount.account,
-          ...(freshTxn.bookingGroupId ? { transfer_group: freshTxn.bookingGroupId } : {}),
-          metadata: {
-            bookingId: freshTxn.booking?.toString() || '',
-            transactionId: freshTxn.transactionId,
-            type: 'RETRY_ARTIST_PAYOUT',
-          },
         })
 
         availableAudCents -= amountCents

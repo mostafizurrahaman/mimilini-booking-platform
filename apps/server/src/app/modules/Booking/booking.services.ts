@@ -46,6 +46,12 @@ import { AppError } from '@repo/shared'
 import { stripe, getOrCreateStripeGstTaxRate } from '@app/libs/stripe'
 import configs from '@app/configs'
 import { logger } from '@app/libs/logger'
+import { withArtistLock } from '@app/libs/artist-lock'
+import { assertQuoteSlotAvailable } from '../Quote/quote.slots'
+import { withQuoteLock } from '../../jobs/quote.jobs'
+import { chargeBalanceOnce, findPaidBalance } from '@app/libs/balance-charge'
+import { withBookingLock } from '@app/libs/booking-lock'
+import { transferArtistPayout } from '@app/libs/artist-payout'
 import Stripe from 'stripe'
 import mongoose from 'mongoose'
 import httpStatus from 'http-status'
@@ -56,6 +62,7 @@ import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import { isValidCoordinates } from '@app/libs'
 import {
   calculateBookingBreakdown,
+  calculateLateCancelSplit,
   calculateArtistCancellationPenalty,
   calculateDistanceKm,
   round2,
@@ -529,7 +536,11 @@ const assertDateNotBlockedByArtist = async (
 /**
  * Create a new booking, apply promo/wallet, charge 20% deposit and vault card
  */
-const createBooking = async (user: IUser, input: ICreateBookingInput) => {
+// One at a time per professional, so two customers cannot take the same slot
+const createBooking = async (user: IUser, input: ICreateBookingInput) =>
+  withArtistLock(String(input.artist), () => createBookingUnlocked(user, input))
+
+const createBookingUnlocked = async (user: IUser, input: ICreateBookingInput) => {
   const serviceIds = extractServiceIds(input.services)
   if (serviceIds.length === 0) {
     throw new AppError(httpStatus.BAD_REQUEST, 'At least one service must be selected')
@@ -669,6 +680,15 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
       'This professional is already booked for the selected time slot. Please choose another time.'
     )
   }
+
+  // Vacation, working days, hours and breaks: the same rules a quote has to pass
+  await assertQuoteSlotAvailable({
+    artistId: input.artist,
+    bookingDate: input.bookingDate,
+    startTime: normalizedStartTime,
+    endTime,
+    timezone,
+  })
 
   // 4. Address & Travel Distance Calculation
   let travelFee = 0
@@ -832,17 +852,6 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
     effectivePaymentMethodId = existingCard.stripePaymentMethodId
   }
 
-  // 8b. Debit wallet credit if applied (reserves credit for both Quick Booking and Requested Booking)
-  if (breakdown.platformCreditApplied > 0) {
-    await walletServices.debitUserWallet({
-      userId: user._id,
-      amount: breakdown.platformCreditApplied,
-      source: WALLET_SOURCE.BOOKING_PAYMENT,
-      bookingGroupId,
-      description: `Platform credit applied to booking #${bookingNumber}`,
-    })
-  }
-
   if (isQuickBooking) {
     // 7. Verify Stripe customer exists
     if (!user.stripeCustomerId) {
@@ -851,7 +860,6 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
         'Stripe client profile not found. Please setup a payment method first.'
       )
     }
-    const stripeCustomerId = user.stripeCustomerId
 
     if (breakdown.initialDepositAmount > 0 && !effectivePaymentMethodId) {
       const defaultCard = await PaymentMethod.findOne({ user: user._id, isDefault: true })
@@ -863,6 +871,21 @@ const createBooking = async (user: IUser, input: ICreateBookingInput) => {
       }
       effectivePaymentMethodId = defaultCard.stripePaymentMethodId
     }
+  }
+
+  // 8b. Debit wallet credit after the card checks, so a rejected request never loses credit
+  if (breakdown.platformCreditApplied > 0) {
+    await walletServices.debitUserWallet({
+      userId: user._id,
+      amount: breakdown.platformCreditApplied,
+      source: WALLET_SOURCE.BOOKING_PAYMENT,
+      bookingGroupId,
+      description: `Platform credit applied to booking #${bookingNumber}`,
+    })
+  }
+
+  if (isQuickBooking) {
+    const stripeCustomerId = user.stripeCustomerId!
 
     // 9. 20% Deposit Stripe Payment Intent
     if (breakdown.initialDepositAmount > 0 && effectivePaymentMethodId) {
@@ -1190,16 +1213,35 @@ const voidOrCreditNoteInvoice = async (
  */
 // One cancellation per booking at a time (single PM2 instance). Separate from the quote
 // money lock, which cancelQuoteBooking takes inside this one.
-const cancelLocks = new Map<string, Promise<unknown>>()
-const withCancelLock = async <T>(bookingId: string, task: () => Promise<T>): Promise<T> => {
-  const previous = cancelLocks.get(bookingId) || Promise.resolve()
-  const next = previous.catch(() => null).then(task)
-  cancelLocks.set(bookingId, next)
-  try {
-    return await next
-  } finally {
-    if (cancelLocks.get(bookingId) === next) cancelLocks.delete(bookingId)
+/** A cancel in the middle of a charge would take the money for a cancelled booking. */
+const assertNoPaymentInProgress = async (booking: any) => {
+  if (booking.balancePayment?.status !== PAYMENT_STAGE_STATUS.PROCESSING) return
+
+  const claimedAt = booking.balancePayment.paidAt
+  if (claimedAt && moment().diff(claimedAt, 'minutes') < 10) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'A payment is being processed for this booking. Please try again in a few minutes.'
+    )
   }
+
+  // Left over from a crash: ask Stripe whether the money was taken
+  const paid = booking.stripeCustomerId
+    ? await findPaidBalance(booking.stripeCustomerId, booking.bookingNumber)
+    : undefined
+  booking.balancePayment.status = paid
+    ? PAYMENT_STAGE_STATUS.CAPTURED
+    : PAYMENT_STAGE_STATUS.PENDING
+  if (paid) booking.balancePayment.stripePaymentIntentId = paid.id
+  await Booking.updateOne(
+    { _id: booking._id },
+    {
+      $set: {
+        'balancePayment.status': booking.balancePayment.status,
+        ...(paid ? { 'balancePayment.stripePaymentIntentId': paid.id } : {}),
+      },
+    }
+  )
 }
 
 /** Work has started or a no-show is under review: only an admin decides from here. */
@@ -1228,6 +1270,7 @@ const customerCancelUnlocked = async (
   if (!booking) {
     throw new AppError(httpStatus.NOT_FOUND, 'Booking not found')
   }
+  await assertNoPaymentInProgress(booking)
 
   const isCustomer = booking.customer._id.toString() === user._id.toString()
   const isAdmin = user.role === 'admin' || user.role === 'super_admin'
@@ -1250,6 +1293,12 @@ const customerCancelUnlocked = async (
     )
   }
   assertNotUnderWayOrDisputed(booking.status)
+  if (!isAdmin && bookingStart(booking).isSameOrBefore(moment())) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'This appointment has already started. It can no longer be cancelled; please contact support.'
+    )
+  }
 
   const isInitialPaid = booking.initialPayment.status === PAYMENT_STAGE_STATUS.CAPTURED
   const isBalancePaid =
@@ -1388,6 +1437,7 @@ const customerCancelUnlocked = async (
       const alreadyRestored = await WalletLedger.findOne({
         booking: booking._id,
         source: WALLET_SOURCE.BOOKING_ROLLBACK,
+        description: { $not: /payment failed/i },
       })
       if (!alreadyRestored) {
         await walletServices.creditUserWallet({
@@ -1521,13 +1571,14 @@ const customerCancelUnlocked = async (
   let customerCreditAmount = 0
   let artistShareAmount = 0
 
-  if (isBalancePaid) {
+  const lateSplit = calculateLateCancelSplit(booking)
+
+  if (lateSplit.isFullyPaid) {
     // Platform keeps the original 20% deposit
     // Customer gets 50% of artist net payout (40% of total booking) as Platform Credit
     // Artist gets 50% of artist net payout (40% of total booking) transferred to their Stripe account
-    const baseNetPayout = booking.artistNetPayout
-    customerCreditAmount = round2(baseNetPayout * 0.5)
-    artistShareAmount = round2(baseNetPayout - customerCreditAmount)
+    customerCreditAmount = lateSplit.customerCredit
+    artistShareAmount = lateSplit.artistShare
 
     if (customerCreditAmount > 0) {
       const alreadyCredited = await WalletLedger.findOne({
@@ -1552,15 +1603,11 @@ const customerCancelUnlocked = async (
     const artistAccount = await Account.findOne({ user: booking.artist._id })
     if (artistAccount?.account && artistShareAmount > 0) {
       try {
-        const transfer = await stripe.transfers.create({
-          amount: Math.round(artistShareAmount * 100),
-          currency: 'aud',
+        const transfer = await transferArtistPayout({
+          txnId: `TXN-${booking.bookingNumber}-LATE-CANCEL`,
+          bookingId: booking._id.toString(),
+          amount: artistShareAmount,
           destination: artistAccount.account,
-          transfer_group: `GRP-${booking.bookingNumber}`,
-          metadata: {
-            bookingId: booking._id.toString(),
-            type: 'LATE_CANCELLATION_ARTIST_SHARE',
-          },
         })
         isTransferSuccessful = true
         stripeTransferId = transfer.id
@@ -1589,6 +1636,7 @@ const customerCancelUnlocked = async (
           status: isTransferSuccessful ? PAYMENT_STATUS.SUCCEEDED : PAYMENT_STATUS.PENDING,
           ...(stripeTransferId ? { stripeTransferId } : {}),
           failureReason: isTransferSuccessful ? null : transferFailureReason,
+          amount: artistShareAmount,
           artistNetShare: artistShareAmount,
         },
         $setOnInsert: {
@@ -1600,7 +1648,6 @@ const customerCancelUnlocked = async (
           type: PAYMENT_TRANSACTION_TYPE.CANCELLATION_FEE,
           gateway: PAYMENT_GATEWAY.STRIPE_CONNECT,
           currency: 'AUD',
-          amount: booking.balancePayment.amount,
           platformCreditUsed: 0,
           marketplaceFee: booking.platformCommissionAmount || 0,
           marketplaceFeeGst: booking.platformCommissionGst || 0,
@@ -1623,11 +1670,13 @@ const customerCancelUnlocked = async (
     booking.cancellationFeeCharged = 0
   }
 
-  // Wallet credit the client spent on this booking goes back, as on every other cancel path
-  if (booking.platformCreditApplied > 0) {
+  // Deposit-only bookings get their wallet credit back. When fully paid, the split above
+  // already covers the credit, so restoring it too would return more than was paid.
+  if (!lateSplit.isFullyPaid && booking.platformCreditApplied > 0) {
     const alreadyRestored = await WalletLedger.findOne({
       booking: booking._id,
       source: WALLET_SOURCE.BOOKING_ROLLBACK,
+      description: { $not: /payment failed/i },
     })
     if (!alreadyRestored) {
       await walletServices.creditUserWallet({
@@ -1663,7 +1712,7 @@ const customerCancelUnlocked = async (
     logger.warn(`[Custom Credit Note PDF] Generation failed for late cancellation: ${cnErr?.message}`)
   }
 
-  const lateMessage = isBalancePaid
+  const lateMessage = lateSplit.isFullyPaid
     ? `Booking cancelled under Late Cancellation policy (within 24 hours of appointment). Platform retained the 20% deposit. You received $${customerCreditAmount} Platform Credit (50% of professional net payout).`
     : isInitialPaid
       ? 'Booking cancelled under Late Cancellation policy (within 24 hours of appointment). The 20% deposit is non-refundable and forfeited.'
@@ -1689,7 +1738,7 @@ const customerCancelUnlocked = async (
         senderName: user.name,
         senderPicture: user.profileImage,
         title: 'Booking Cancelled by Client',
-        message: `${user.name} has cancelled booking #${booking.bookingNumber} within 24 hours of appointment.${isBalancePaid ? ` You received 50% compensation payout ($${artistShareAmount} AUD).` : ''}`,
+        message: `${user.name} has cancelled booking #${booking.bookingNumber} within 24 hours of appointment.${lateSplit.isFullyPaid ? ` You received 50% compensation payout ($${artistShareAmount} AUD).` : ''}`,
         type: NOTIFICATION_TYPE.BOOKING_CANCELLED,
         bookingId: booking._id,
         bookingNumber: booking.bookingNumber,
@@ -1732,6 +1781,7 @@ const artistCancelUnlocked = async (
   if (!booking) {
     throw new AppError(httpStatus.NOT_FOUND, 'Booking not found')
   }
+  await assertNoPaymentInProgress(booking)
 
   const isArtist = booking.artist._id.toString() === user._id.toString()
   const isAdmin = user.role === 'admin' || user.role === 'super_admin'
@@ -1887,6 +1937,7 @@ const artistCancelUnlocked = async (
     const alreadyRestored = await WalletLedger.findOne({
       booking: booking._id,
       source: WALLET_SOURCE.BOOKING_ROLLBACK,
+      description: { $not: /payment failed/i },
     })
     if (!alreadyRestored) {
       await walletServices.creditUserWallet({
@@ -2101,13 +2152,13 @@ const artistCancelUnlocked = async (
  * Routes to customerCancelBooking or artistCancelBooking based on role, or executes admin cancellation.
  */
 const customerCancelBooking = (user: IUser, bookingId: string, cancellationReason?: string) =>
-  withCancelLock(bookingId, () => customerCancelUnlocked(user, bookingId, cancellationReason))
+  withBookingLock(bookingId, () => customerCancelUnlocked(user, bookingId, cancellationReason))
 
 const artistCancelBooking = (user: IUser, bookingId: string, cancellationReason?: string) =>
-  withCancelLock(bookingId, () => artistCancelUnlocked(user, bookingId, cancellationReason))
+  withBookingLock(bookingId, () => artistCancelUnlocked(user, bookingId, cancellationReason))
 
 const cancelBooking = (user: IUser, bookingId: string, cancellationReason?: string) =>
-  withCancelLock(bookingId, () => cancelUnlocked(user, bookingId, cancellationReason))
+  withBookingLock(bookingId, () => cancelUnlocked(user, bookingId, cancellationReason))
 
 const cancelUnlocked = async (user: IUser, bookingId: string, cancellationReason?: string) => {
   if (!cancellationReason || !cancellationReason.trim()) {
@@ -2117,6 +2168,7 @@ const cancelUnlocked = async (user: IUser, bookingId: string, cancellationReason
   if (!booking) {
     throw new AppError(httpStatus.NOT_FOUND, 'Booking not found')
   }
+  await assertNoPaymentInProgress(booking)
 
   const isCustomer = booking.customer._id.toString() === user._id.toString()
   const isArtist = booking.artist._id.toString() === user._id.toString()
@@ -2508,7 +2560,10 @@ const getBookingById = async (user: IUser, bookingId: string) => {
 /**
  * Pay remaining 80% balance (manual customer settlement or retry during 1-hour rectification)
  */
-const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: string) => {
+const payBalance = (user: IUser, bookingId: string, paymentMethodId?: string) =>
+  withBookingLock(bookingId, () => payBalanceUnlocked(user, bookingId, paymentMethodId))
+
+const payBalanceUnlocked = async (user: IUser, bookingId: string, paymentMethodId?: string) => {
   const booking = await Booking.findOne({
     _id: bookingId,
     customer: user._id,
@@ -2592,8 +2647,43 @@ const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: stri
     }
   }
 
+  // Claim the balance before charging, so a second tap or the auto charge cannot charge again.
+  // A claim older than 10 minutes is left over from a crash.
+  const statusBeforeAttempt =
+    booking.balancePayment.status === PAYMENT_STAGE_STATUS.PROCESSING
+      ? PAYMENT_STAGE_STATUS.PENDING
+      : booking.balancePayment.status
+  const claimed = await Booking.findOneAndUpdate(
+    {
+      _id: booking._id,
+      status: { $in: validBalancePayStatuses },
+      $or: [
+        {
+          'balancePayment.status': {
+            $in: [PAYMENT_STAGE_STATUS.PENDING, PAYMENT_STAGE_STATUS.FAILED],
+          },
+        },
+        {
+          'balancePayment.status': PAYMENT_STAGE_STATUS.PROCESSING,
+          'balancePayment.paidAt': { $lte: moment().subtract(10, 'minutes').toDate() },
+        },
+      ],
+    },
+    {
+      $set: {
+        'balancePayment.status': PAYMENT_STAGE_STATUS.PROCESSING,
+        'balancePayment.paidAt': new Date(),
+      },
+    },
+    { new: true }
+  )
+  if (!claimed) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'The balance payment is already being processed')
+  }
+  // Keeps the in-memory copy in step, so a later save writes whatever status follows
+  booking.balancePayment.status = PAYMENT_STAGE_STATUS.PROCESSING
+
   const transferGroup = booking.bookingGroupId || `GRP-${booking.bookingNumber}`
-  const statusBeforeAttempt = booking.balancePayment.status
   const balanceDueAt =
     booking.balancePayment.dueDate ||
     bookingStart(booking).subtract(24, 'hours').toDate()
@@ -2620,7 +2710,7 @@ const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: stri
       piParams.customer = booking.stripeCustomerId
     }
 
-    const paymentIntent = await stripe.paymentIntents.create(piParams)
+    const paymentIntent = await chargeBalanceOnce(piParams)
 
     if (paymentIntent.status === 'succeeded') {
       let stripeReceiptUrl: string | null = null
@@ -2641,8 +2731,12 @@ const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: stri
       booking.balancePayment.paidAt = new Date()
       booking.balancePayment.stripePaymentIntentId = paymentIntent.id
       booking.balancePayment.stripeReceiptUrl = stripeReceiptUrl
-      booking.status = BOOKING_STATUS.CONFIRMED
       await booking.save()
+      // Only a rescheduled booking moves back to confirmed: never revive a cancelled one
+      await Booking.updateOne(
+        { _id: booking._id, status: BOOKING_STATUS.RESCHEDULED },
+        { $set: { status: BOOKING_STATUS.CONFIRMED } }
+      )
 
       // Mark customer master invoice paid in full in Stripe
       if (booking.stripeInvoiceId) {
@@ -2763,12 +2857,15 @@ const payBalance = async (user: IUser, bookingId: string, paymentMethodId?: stri
       throw new Error(`PaymentIntent status: ${paymentIntent.status}`)
     }
   } catch (err: any) {
+    // The money was taken: an error in the follow-up work must not reopen the balance
+    if ((booking.balancePayment.status as string) === PAYMENT_STAGE_STATUS.CAPTURED) throw err
+
     // Paying early and failing changes nothing: the auto charge still runs on the due date
-    if (
-      statusBeforeAttempt !== PAYMENT_STAGE_STATUS.FAILED &&
-      booking.balancePayment.status !== PAYMENT_STAGE_STATUS.CAPTURED &&
-      moment().isBefore(balanceDueAt)
-    ) {
+    if (statusBeforeAttempt !== PAYMENT_STAGE_STATUS.FAILED && moment().isBefore(balanceDueAt)) {
+      await Booking.updateOne(
+        { _id: booking._id, 'balancePayment.status': PAYMENT_STAGE_STATUS.PROCESSING },
+        { $set: { 'balancePayment.status': statusBeforeAttempt } }
+      )
       throw new AppError(
         httpStatus.PAYMENT_REQUIRED,
         `Balance payment failed: ${err?.message || 'Card declined'}. Your booking is not affected, please try another card.`
@@ -3791,6 +3888,7 @@ const executeInitialDepositPayment = async ({
   clientSecret?: string | undefined
   breakdown?: any
   error?: string | undefined
+  closed?: boolean
 }> => {
   if (!booking.populated('service')) {
     await booking.populate('service')
@@ -3805,10 +3903,13 @@ const executeInitialDepositPayment = async ({
   const gstPercent = platformSettings?.gstPercentage ?? 10
   const stripeGstTaxRateId = booking.stripeGstTaxRateId || platformSettings?.stripeGstTaxRateId
 
+  // Credit debited when the booking was requested is already this booking's money
+  const reservedCredit = booking.platformCreditApplied || 0
   const useCredit =
-    usePlatformCredit !== undefined
+    reservedCredit > 0 ||
+    (usePlatformCredit !== undefined
       ? Boolean(usePlatformCredit)
-      : Boolean(booking.usePlatformCredit || booking.platformCreditApplied > 0)
+      : Boolean(booking.usePlatformCredit))
 
   const breakdown = calculateBookingBreakdown({
     servicePrice: booking.servicePrice,
@@ -3817,10 +3918,11 @@ const executeInitialDepositPayment = async ({
     isArtistGstRegistered: artistProfile?.isGstRegistered ?? false,
     promoCode: promoDoc,
     usePlatformCredit: useCredit,
-    availableWalletCredit: wallet.balance,
+    availableWalletCredit: reservedCredit > 0 ? reservedCredit : wallet.balance,
     platformCommissionPercent,
     gstPercent,
   })
+  const creditDebitedNow = reservedCredit > 0 ? 0 : breakdown.platformCreditApplied
 
   // 1. Resolve Stripe Customer
   if (breakdown.initialDepositAmount > 0 && !customerUser.stripeCustomerId) {
@@ -3877,7 +3979,7 @@ const executeInitialDepositPayment = async ({
   }
 
   // 3. Debit wallet credit if applied and not already debited at booking creation
-  if (breakdown.platformCreditApplied > 0 && !(booking.platformCreditApplied > 0)) {
+  if (creditDebitedNow > 0) {
     await walletServices.debitUserWallet({
       userId: customerUser._id,
       amount: breakdown.platformCreditApplied,
@@ -3923,10 +4025,10 @@ const executeInitialDepositPayment = async ({
       if (paymentIntent.status === 'succeeded') {
         initialStatus = 'captured'
       } else {
-        if (breakdown.platformCreditApplied > 0) {
+        if (creditDebitedNow > 0) {
           await walletServices.rollbackDebit(
             customerUser._id,
-            breakdown.platformCreditApplied,
+            creditDebitedNow,
             booking._id,
             'Initial deposit payment failed - credit reversed'
           )
@@ -3937,10 +4039,10 @@ const executeInitialDepositPayment = async ({
         }
       }
     } catch (paymentErr: any) {
-      if (breakdown.platformCreditApplied > 0) {
+      if (creditDebitedNow > 0) {
         await walletServices.rollbackDebit(
           customerUser._id,
-          breakdown.platformCreditApplied,
+          creditDebitedNow,
           booking._id,
           'Initial deposit payment failed - credit reversed'
         )
@@ -3956,10 +4058,10 @@ const executeInitialDepositPayment = async ({
   }
 
   if (initialStatus !== 'captured') {
-    if (breakdown.platformCreditApplied > 0) {
+    if (creditDebitedNow > 0) {
       await walletServices.rollbackDebit(
         customerUser._id,
-        breakdown.platformCreditApplied,
+        creditDebitedNow,
         booking._id,
         'Initial deposit payment failed - credit reversed'
       )
@@ -3967,6 +4069,44 @@ const executeInitialDepositPayment = async ({
     return {
       success: false,
       error: 'Deposit payment could not be captured.',
+    }
+  }
+
+  // The customer, admin or an expiry job may have closed the booking while Stripe was charging
+  const stillOpen = await Booking.findOneAndUpdate(
+    { _id: booking._id, status: booking.status },
+    {
+      $set: {
+        status: BOOKING_STATUS.CONFIRMED,
+        platformCreditApplied: breakdown.platformCreditApplied,
+        'initialPayment.status': PAYMENT_STAGE_STATUS.CAPTURED,
+        'initialPayment.amount': breakdown.initialDepositAmount,
+        'initialPayment.stripePaymentIntentId': stripePaymentIntentId || null,
+        'initialPayment.paidAt': new Date(),
+        'balancePayment.amount': breakdown.balanceDueAmount,
+      },
+    }
+  )
+  if (!stillOpen) {
+    if (stripePaymentIntentId) {
+      await stripe.refunds.create(
+        { payment_intent: stripePaymentIntentId },
+        { idempotencyKey: `closed-deposit-${stripePaymentIntentId}` }
+      )
+    }
+    if (creditDebitedNow > 0) {
+      await walletServices.rollbackDebit(
+        customerUser._id,
+        creditDebitedNow,
+        booking._id,
+        'Initial deposit payment failed - credit reversed'
+      )
+    }
+    return {
+      success: false,
+      closed: true,
+      error:
+        'This booking was cancelled or expired while the payment was processing. Any charge has been refunded.',
     }
   }
 
@@ -3982,6 +4122,17 @@ const executeInitialDepositPayment = async ({
         },
       },
       { upsert: true }
+    )
+  }
+
+  // Less credit used than reserved (card minimum): give the difference back
+  const unusedCredit = round2(reservedCredit - breakdown.platformCreditApplied)
+  if (reservedCredit > 0 && unusedCredit > 0) {
+    await walletServices.rollbackDebit(
+      customerUser._id,
+      unusedCredit,
+      undefined,
+      `Unused platform credit returned for booking #${booking.bookingNumber}`
     )
   }
 
@@ -4255,8 +4406,22 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
       return depositResult.booking
     }
 
+    if (depositResult.closed) {
+      throw new AppError(httpStatus.CONFLICT, depositResult.error as string)
+    }
+
     // 3. Fallback: Payment failed or no payment method available
     // Transition booking to ACCEPTED with 1-hour retry window
+    const stillRequested = await Booking.findOneAndUpdate(
+      { _id: booking._id, status: BOOKING_STATUS.REQUESTED },
+      { $set: { status: BOOKING_STATUS.ACCEPTED } }
+    )
+    if (!stillRequested) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        'This booking was cancelled or expired while it was being accepted.'
+      )
+    }
     booking.status = BOOKING_STATUS.ACCEPTED
     booking.initialPayment.status = PAYMENT_STAGE_STATUS.FAILED
     booking.initialPayment.dueDate = moment().add(1, 'hour').toDate()
@@ -4323,7 +4488,25 @@ const acceptBooking = async (user: IUser, bookingId: string) => {
 /**
  * Customer confirms booking payment (20% deposit) after artist has accepted the requested booking
  */
+const depositPaymentLocks = new Set<string>()
+
 const confirmBookingPayment = async (
+  user: IUser,
+  bookingId: string,
+  input: { paymentMethodId?: string; usePlatformCredit?: boolean }
+) => {
+  if (depositPaymentLocks.has(bookingId)) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'This payment is already being processed')
+  }
+  depositPaymentLocks.add(bookingId)
+  try {
+    return await confirmBookingPaymentUnlocked(user, bookingId, input)
+  } finally {
+    depositPaymentLocks.delete(bookingId)
+  }
+}
+
+const confirmBookingPaymentUnlocked = async (
   user: IUser,
   bookingId: string,
   input: { paymentMethodId?: string; usePlatformCredit?: boolean }
@@ -4454,6 +4637,15 @@ const declineBooking = async (user: IUser, bookingId: string, reason?: string) =
       httpStatus.BAD_REQUEST,
       'A valid decline reason is required to decline this booking request'
     )
+  }
+
+  // Only one of two taps, or the tap and the expiry job, may restore the credit
+  const claimed = await Booking.findOneAndUpdate(
+    { _id: booking._id, status: BOOKING_STATUS.REQUESTED },
+    { $set: { status: BOOKING_STATUS.DECLINED } }
+  )
+  if (!claimed) {
+    throw new AppError(httpStatus.CONFLICT, 'This booking request has already been handled')
   }
 
   const trimmedReason = reason.trim()
@@ -4671,7 +4863,16 @@ const completeBooking = async (
 /**
  * Customer signs for a booking service completion
  */
+// Same lock as the advance release job, so both cannot send the advance
 const customerSign = async (
+  user: IUser,
+  bookingId: string,
+  payload: {
+    customerSignature: string
+  }
+) => withQuoteLock(String(bookingId), () => customerSignUnlocked(user, bookingId, payload))
+
+const customerSignUnlocked = async (
   user: IUser,
   bookingId: string,
   payload: {
@@ -4727,12 +4928,7 @@ const customerSign = async (
   const netPayout = round2(
     Math.max(0, (booking.artistNetPayout || 0) - (advanceAlreadySent ? advanceNet : 0))
   )
-  if (
-    booking.source === 'quote' &&
-    booking.advancePayment &&
-    !advanceAlreadySent &&
-    booking.advancePayment.status === PAYMENT_STAGE_STATUS.CAPTURED
-  ) {
+  if (booking.source === 'quote' && booking.advancePayment && !advanceAlreadySent) {
     booking.advancePayment.releasedAt = new Date()
   }
   const txnId = `TXN-${booking.bookingNumber}-SIGN-PAYOUT`
@@ -4748,15 +4944,11 @@ const customerSign = async (
     const artistAccount = await Account.findOne({ user: booking.artist })
     if (artistAccount?.account) {
       try {
-        const transfer = await stripe.transfers.create({
-          amount: Math.round(netPayout * 100),
-          currency: 'aud',
+        const transfer = await transferArtistPayout({
+          txnId: txnId,
+          bookingId: booking._id.toString(),
+          amount: netPayout,
           destination: artistAccount.account,
-          transfer_group: `GRP-${booking.bookingNumber}`,
-          metadata: {
-            bookingId: booking._id.toString(),
-            type: 'CUSTOMER_SIGN_ARTIST_PAYOUT',
-          },
         })
         stripeTransferId = transfer.id
         booking.completionDetails!.payoutTransferredAt = new Date()
@@ -4911,14 +5103,14 @@ const requestReschedule = async (
     )
   }
 
-  if (isCustomer && !isAdmin) {
-    if (booking.initialPayment?.status !== PAYMENT_STAGE_STATUS.CAPTURED) {
-      throw new AppError(
-        httpStatus.BAD_REQUEST,
-        'Cannot request reschedule: Initial deposit payment must be confirmed first.'
-      )
-    }
+  if (booking.initialPayment?.status !== PAYMENT_STAGE_STATUS.CAPTURED) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Cannot request reschedule: Initial deposit payment must be confirmed first.'
+    )
+  }
 
+  if (isCustomer && !isAdmin) {
     const hoursUntilAppointment = currentApptDateTime.diff(moment(), 'hours', true)
     if (hoursUntilAppointment < 2) {
       throw new AppError(
@@ -5271,6 +5463,7 @@ const respondReschedule = async (
     booking.startTime = booking.rescheduleRequest.newStartTime
     booking.endTime = booking.rescheduleRequest.newEndTime
     booking.status = BOOKING_STATUS.RESCHEDULED
+    booking.isReminderSent = false
     booking.rescheduleRequest.status = 'accepted'
     booking.rescheduleRequest.respondedAt = new Date()
 
@@ -5420,6 +5613,13 @@ const reportCustomerNoShow = async (
   user: IUser,
   bookingId: string,
   payload: { reason?: string; isSafetyConcern?: boolean } = {}
+) =>
+  withBookingLock(bookingId, () => reportCustomerNoShowUnlocked(user, bookingId, payload))
+
+const reportCustomerNoShowUnlocked = async (
+  user: IUser,
+  bookingId: string,
+  payload: { reason?: string; isSafetyConcern?: boolean } = {}
 ) => {
   const booking = await Booking.findById(bookingId).populate('artist customer')
   if (!booking) {
@@ -5460,12 +5660,26 @@ const reportCustomerNoShow = async (
     )
   }
 
-  // Attempt to capture remaining 80% balance if still pending
-  if (
+  // Attempt to capture remaining 80% balance if still pending. The claim stops a second tap
+  // or the auto charge from charging it again.
+  const claimedBalance =
     booking.balancePayment.status === PAYMENT_STAGE_STATUS.PENDING &&
     booking.stripePaymentMethodId &&
     booking.balancePayment.amount > 0
-  ) {
+      ? await Booking.findOneAndUpdate(
+          { _id: booking._id, 'balancePayment.status': PAYMENT_STAGE_STATUS.PENDING },
+          {
+            $set: {
+              'balancePayment.status': PAYMENT_STAGE_STATUS.PROCESSING,
+              'balancePayment.paidAt': new Date(),
+            },
+          },
+          { new: true }
+        )
+      : null
+
+  if (claimedBalance) {
+    booking.balancePayment.status = PAYMENT_STAGE_STATUS.PROCESSING
     try {
       const piParams: any = {
         amount: Math.round(booking.balancePayment.amount * 100),
@@ -5483,7 +5697,7 @@ const reportCustomerNoShow = async (
       if (booking.stripeCustomerId) {
         piParams.customer = booking.stripeCustomerId
       }
-      const pi = await stripe.paymentIntents.create(piParams)
+      const pi = await chargeBalanceOnce(piParams)
       if (pi.status === 'succeeded') {
         booking.balancePayment.status = PAYMENT_STAGE_STATUS.CAPTURED
         booking.balancePayment.paidAt = new Date()
@@ -5491,6 +5705,10 @@ const reportCustomerNoShow = async (
       }
     } catch (e: any) {
       logger.warn(`Failed to auto-charge balance for reported no-show: ${e?.message}`)
+    }
+    // Not collected: hand it back so it can still be paid
+    if ((booking.balancePayment.status as string) === PAYMENT_STAGE_STATUS.PROCESSING) {
+      booking.balancePayment.status = PAYMENT_STAGE_STATUS.PENDING
     }
   }
 
@@ -5619,15 +5837,11 @@ const verifyCustomerNoShow = async (
       )
     } else if (artistAccount?.account && netPayout > 0) {
       try {
-        const transfer = await stripe.transfers.create({
-          amount: Math.round(netPayout * 100),
-          currency: 'aud',
+        const transfer = await transferArtistPayout({
+          txnId: `TXN-${booking.bookingNumber}-NO-SHOW-PAYOUT`,
+          bookingId: booking._id.toString(),
+          amount: netPayout,
           destination: artistAccount.account,
-          transfer_group: `GRP-${booking.bookingNumber}`,
-          metadata: {
-            bookingId: booking._id.toString(),
-            type: 'NO_SHOW_ARTIST_PROTECTED_PAYOUT',
-          },
         })
         isTransferSuccessful = true
         stripeTransferId = transfer.id
@@ -6595,7 +6809,20 @@ const getBookingTimelineAdmin = async (bookingId: string, user?: IUser) => {
   }
 }
 
-const getBookingTimeline = async (bookingId: string, user?: IUser) => {
+const getBookingTimeline = async (bookingId: string, user: IUser) => {
+  const booking = await Booking.findOne(
+    mongoose.Types.ObjectId.isValid(bookingId) ? { _id: bookingId } : { bookingNumber: bookingId }
+  ).select('customer artist')
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Booking not found')
+  }
+
+  const viewer = String(user._id)
+  const isAdmin = user.role === 'admin' || user.role === 'super_admin'
+  if (!isAdmin && viewer !== String(booking.customer) && viewer !== String(booking.artist)) {
+    throw new AppError(httpStatus.FORBIDDEN, 'Access denied to this booking')
+  }
+
   return getBookingTimelineAdmin(bookingId, user)
 }
 

@@ -1,3 +1,4 @@
+import { withArtistLock } from '@app/libs/artist-lock'
 import {
   ArtistBlockedDate,
   artistBlockedDateSearchableFields,
@@ -14,6 +15,7 @@ import type {
   TUpdateArtistBlockedDatePayloadType,
   TGetAllArtistBlockedDateQueryParamsType,
 } from './artist-blocked-date.validations'
+import { availabilityServices } from '../Availability/availability.services'
 
 const getTodayDateOnly = () => moment.tz('Australia/Sydney').format(DATE_ONLY_FORMAT)
 
@@ -33,7 +35,13 @@ const normalizeBlockedDates = (payload: TCreateArtistBlockedDatePayloadType) => 
   return [...new Set(dates)]
 }
 
-const createArtistBlockedDate = async (
+const createArtistBlockedDate = (
+  user: IUser,
+  payload: TCreateArtistBlockedDatePayloadType
+) =>
+  withArtistLock(String(user._id), () => createArtistBlockedDateUnlocked(user, payload))
+
+const createArtistBlockedDateUnlocked = async (
   user: IUser,
   payload: TCreateArtistBlockedDatePayloadType
 ) => {
@@ -65,6 +73,8 @@ const createArtistBlockedDate = async (
     )
   }
 
+  await availabilityServices.assertNoBookingsOnDates(user._id, (date) => dates.includes(date))
+
   const result = await ArtistBlockedDate.insertMany(
     dates.map((date) => ({
       user: user._id,
@@ -77,7 +87,14 @@ const createArtistBlockedDate = async (
   return result.length === 1 ? result[0] : result
 }
 
-const updateArtistBlockedDate = async (
+const updateArtistBlockedDate = (
+  user: IUser,
+  id: string,
+  payload: TUpdateArtistBlockedDatePayloadType
+) =>
+  withArtistLock(String(user._id), () => updateArtistBlockedDateUnlocked(user, id, payload))
+
+const updateArtistBlockedDateUnlocked = async (
   user: IUser,
   id: string,
   payload: TUpdateArtistBlockedDatePayloadType
@@ -109,6 +126,13 @@ const updateArtistBlockedDate = async (
 
     if (duplicate) {
       throw new AppError(httpStatus.CONFLICT, `This date is already blocked: ${nextDate}`)
+    }
+
+    if (nextDate !== existing.date) {
+      await availabilityServices.assertNoBookingsOnDates(
+        existing.user,
+        (date) => date === nextDate
+      )
     }
   }
 

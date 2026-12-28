@@ -288,3 +288,35 @@ export const findScheduleUpdateBookingConflict = (
 
   return null
 }
+
+/**
+ * The same kind of check for whole dates (vacation, blocked date). Bookings must already be
+ * in the artist's wall clock; appointments that have ended are ignored.
+ */
+export const findBlockedDateBookingConflict = (
+  bookings: IScheduleConflictBooking[],
+  isBlocked: (dateStr: string) => boolean,
+  timezone: string,
+  now: Date = new Date()
+): string | null => {
+  const nowInTz = moment.tz(now, timezone)
+
+  for (const booking of bookings) {
+    const date = moment(booking.bookingDate).format('YYYY-MM-DD')
+    if (!isBlocked(date)) continue
+
+    const bEnd = normalizeToHHmm(booking.endTime)
+    const bStart = normalizeToHHmm(booking.startTime)
+    if (bEnd) {
+      const end = moment.tz(`${date} ${bEnd}`, 'YYYY-MM-DD HH:mm', timezone)
+      if (bStart && bEnd <= bStart) end.add(1, 'day') // runs past midnight
+      if (end.isSameOrBefore(nowInTz)) continue
+    }
+    if (date < nowInTz.clone().subtract(1, 'day').format('YYYY-MM-DD')) continue
+
+    const ref = booking.bookingNumber ? `booking #${booking.bookingNumber}` : 'an active booking'
+    return `Cannot block ${date} because ${ref} is scheduled on it. Please reschedule or cancel this booking first.`
+  }
+
+  return null
+}

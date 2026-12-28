@@ -103,7 +103,8 @@ const getArtistServicesById = catchAsync(async (req, res) => {
 })
 
 const deleteArtistServicesById = catchAsync(async (req, res) => {
-  const result = await artistServicesServices.deleteArtistServicesById(req.params.id as string)
+  const user = await getUserFromRequest(req)
+  const result = await artistServicesServices.deleteArtistServicesById(user, req.params.id as string)
 
   sendResponse(res, {
     success: true,

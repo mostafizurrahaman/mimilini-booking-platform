@@ -44,6 +44,38 @@ import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import mongoose from 'mongoose'
 import { isValidCoordinates } from '@app/libs'
 
+// The only fields the public artist list may return. ID documents, ABN, coordinates,
+// penalty counters and the rest of the user record must never be added here.
+const PUBLIC_ARTIST_LIST_FIELDS = Object.fromEntries(
+  [
+    '_id',
+    'user',
+    'businessName',
+    'professionalTitle',
+    'professionalBio',
+    'yearOfExperience',
+    'isGstRegistered',
+    'businessAddress',
+    'city',
+    'state',
+    'postalCode',
+    'travelRadius',
+    'language',
+    'website',
+    'instagram',
+    'facebook',
+    'portfolioImages',
+    'certifications',
+    'isQuickBookingEnabled',
+    'createdAt',
+    'updatedAt',
+    'userDetails._id',
+    'userDetails.name',
+    'userDetails.profileImage',
+    'userDetails.verificationStatus',
+  ].map((field) => [field, 1 as const])
+)
+
 interface IArtistProfileFile {
   drivingLicenseFrontSide: TMulterFileList
   drivingLicenseBackSide: TMulterFileList
@@ -958,6 +990,26 @@ export interface IAddCertificationPayload {
   url?: string
 }
 
+const ownBucketHost = () =>
+  `${process.env.AWS_S3_BUCKET_NAME}.s3.${process.env.AWS_REGION}.amazonaws.com`
+
+const parseUrl = (value: string) => {
+  try {
+    return new URL(value)
+  } catch {
+    return null
+  }
+}
+
+/** Only a file this API uploaded as a certificate may be removed from S3. */
+const isUploadedCertificate = (value: string) => {
+  const url = parseUrl(value)
+  return (
+    url?.hostname === ownBucketHost().toLowerCase() &&
+    url.pathname.startsWith(`/${AWS_FOLDER_NAMES.Certifications}/`)
+  )
+}
+
 const addCertification = async (
   user: IUser,
   certificateFile?: TMulterFile,
@@ -1005,6 +1057,18 @@ const addCertification = async (
   }
 
   let certUrl = payload?.url?.trim()
+
+  // A typed-in link may only point outside our storage
+  if (certUrl && !certificateFile) {
+    const parsed = parseUrl(certUrl)
+    if (
+      !parsed ||
+      !['http:', 'https:'].includes(parsed.protocol) ||
+      parsed.hostname === ownBucketHost().toLowerCase()
+    ) {
+      throw new AppError(httpStatus.BAD_REQUEST, 'Please upload the certificate file instead.')
+    }
+  }
 
   if (certificateFile) {
     const uploaded = await uploadSingleFileToS3(certificateFile, AWS_FOLDER_NAMES.Certifications)
@@ -1088,7 +1152,11 @@ const removeCertification = async (
   await artistProfile.save()
 
   // Clean up S3 file to prevent orphaned images
-  if (removedCert?.url) {
+  if (
+    removedCert?.url &&
+    isUploadedCertificate(removedCert.url) &&
+    !(await ArtistProfile.exists({ 'certifications.url': removedCert.url }))
+  ) {
     await deleteSingleFileFromS3(removedCert.url).catch((err) =>
       console.error('Failed to delete S3 file for removed certificate:', err)
     )
@@ -1177,9 +1245,7 @@ const getAllArtistProfile = async (query: Partial<TGetAllArtistProfileQueryParam
       },
     },
     {
-      $project: {
-        availabilityDoc: 0,
-      },
+      $project: PUBLIC_ARTIST_LIST_FIELDS,
     }
   )
 
