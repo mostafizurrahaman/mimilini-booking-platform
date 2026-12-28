@@ -57,6 +57,18 @@ const getAllArtistProfile = catchAsync(async (req, res) => {
   })
 })
 
+const getAdminArtistList = catchAsync(async (req, res) => {
+  const result = await artistProfileServices.getAdminArtistList(req.query)
+
+  sendResponse(res, {
+    success: true,
+    statusCode: httpStatus.OK,
+    message: 'Professionals retrieved successfully!',
+    data: result.data,
+    meta: result.meta,
+  })
+})
+
 const findAvailableArtists = catchAsync(async (req, res) => {
   const result = await artistProfileServices.findAvailableArtists(req.query)
 
@@ -235,6 +247,7 @@ export const artistProfileControllers = {
   createArtistProfile,
   updateArtistProfile,
   getAllArtistProfile,
+  getAdminArtistList,
   findAvailableArtists,
   getArtistDetails,
 

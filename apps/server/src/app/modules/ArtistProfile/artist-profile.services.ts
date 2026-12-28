@@ -1274,6 +1274,83 @@ const getAllArtistProfile = async (query: Partial<TGetAllArtistProfileQueryParam
   }
 }
 
+// What an admin may see of the account behind a profile: never the password or 2FA secrets
+const ADMIN_ARTIST_USER_FIELDS = Object.fromEntries(
+  [
+    '_id',
+    'name',
+    'email',
+    'phone',
+    'profileImage',
+    'role',
+    'status',
+    'verificationStatus',
+    'isProfileCompleted',
+    'isStripeConnected',
+    'isOtpVerified',
+    'rejectionReason',
+    'blockedReason',
+    'createdAt',
+    'updatedAt',
+  ].map((field) => [field, 1 as const])
+)
+
+/** Every professional, with ID documents, for the admin dashboard. Admin routes only. */
+const getAdminArtistList = async (query: Partial<TGetAllArtistProfileQueryParamsType>) => {
+  const page = Math.max(1, Number(query.page) || 1)
+  const limit = Math.max(1, Math.min(100, Number(query.limit) || 10))
+  const { searchTerm, sortOrder = 'desc', sortBy = 'createdAt', fromDate, toDate } = query
+
+  const pipeline: PipelineStage[] = []
+
+  if (fromDate || toDate) {
+    const dateFilter: Record<string, unknown> = {}
+    if (fromDate) dateFilter.$gte = new Date(fromDate)
+    if (toDate) dateFilter.$lte = new Date(toDate)
+    pipeline.push({ $match: { createdAt: dateFilter } })
+  }
+
+  pipeline.push(
+    {
+      $lookup: {
+        from: 'users',
+        localField: 'user',
+        foreignField: '_id',
+        pipeline: [{ $project: ADMIN_ARTIST_USER_FIELDS }],
+        as: 'userDetails',
+      },
+    },
+    { $unwind: '$userDetails' }
+  )
+
+  if (searchTerm) {
+    const escaped = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    pipeline.push({
+      $match: {
+        $or: [...artistProfileSearchableFields, 'userDetails.name', 'userDetails.email'].map(
+          (field) => ({ [field]: { $regex: escaped, $options: 'i' } })
+        ),
+      },
+    })
+  }
+
+  pipeline.push({ $sort: { [sortBy]: sortOrder === 'asc' ? 1 : -1 } })
+  pipeline.push({
+    $facet: {
+      data: [{ $skip: (page - 1) * limit }, { $limit: limit }],
+      meta: [{ $count: 'total' }],
+    },
+  })
+
+  const aggregated = await ArtistProfile.aggregate(pipeline)
+  const total = aggregated?.[0]?.meta?.[0]?.total || 0
+
+  return {
+    data: aggregated?.[0]?.data || [],
+    meta: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 },
+  }
+}
+
 export interface IFindArtistsQuery {
   latitude?: number | string
   longitude?: number | string
@@ -2502,6 +2579,7 @@ export const artistProfileServices = {
   createArtistProfile,
   updateArtistProfile,
   getAllArtistProfile,
+  getAdminArtistList,
   findAvailableArtists,
   getArtistDetails,
 

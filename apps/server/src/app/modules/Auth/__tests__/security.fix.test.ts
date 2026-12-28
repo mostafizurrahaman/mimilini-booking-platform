@@ -33,6 +33,7 @@ import { accountServices } from '../../Account/account.services'
 import { artistProfileServices } from '../../ArtistProfile/artist-profile.services'
 import { artistServicesServices } from '../../ArtistServices/artist-services.services'
 import { availabilityServices } from '../../Availability/availability.services'
+import { artistProfileRoutes } from '../../ArtistProfile/artist-profile.routes'
 import { availabilityRoutes } from '../../Availability/availability.routes'
 import { artistBlockedDateServices } from '../../ArtistBlockedDate/artist-blocked-date.services'
 import { bugReportServices } from '../../BugReport/bug-report.services'
@@ -93,6 +94,38 @@ describe('S2 public artist list', () => {
     ]) {
       assert.strictEqual(project[key], undefined, key)
     }
+  })
+})
+
+describe('admin artist list', () => {
+  const layer = (path: string): any => {
+    const found: any = (artistProfileRoutes as any).stack.find((l: any) => l.route?.path === path)
+    return found.route.stack
+  }
+
+  it('the route rejects a request without a token', async () => {
+    const error: any = await new Promise((done) =>
+      layer('/admin/all')[0].handle({ headers: {} }, {}, done)
+    )
+    assert.strictEqual(error?.statusCode, 401)
+  })
+
+  it('returns ID documents but never the password or 2FA secrets', async () => {
+    let pipeline: any[] = []
+    fake(ArtistProfile, 'aggregate', async (stages: any[]) => {
+      pipeline = stages
+      return []
+    })
+    await artistProfileServices.getAdminArtistList({ page: '2', limit: '5' } as any)
+
+    const fields = pipeline.find((s) => s.$lookup).$lookup.pipeline[0].$project
+    assert.strictEqual(fields.email, 1)
+    for (const key of ['passwordHash', 'twoFactorSecret', 'twoFactorBackupCodes']) {
+      assert.strictEqual(fields[key], undefined, key)
+    }
+    assert.ok(!pipeline.some((s) => s.$project), 'profile fields are all returned')
+    const page = pipeline.find((s) => s.$facet).$facet.data
+    assert.deepStrictEqual(page, [{ $skip: 5 }, { $limit: 5 }])
   })
 })
 

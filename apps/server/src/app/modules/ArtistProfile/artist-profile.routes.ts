@@ -146,6 +146,14 @@ router.get(
   artistProfileControllers.findAvailableArtists
 )
 
+// Full profiles with ID documents: admins only
+router.get(
+  '/admin/all',
+  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
+  validateRequest(artistProfileValidations.getAllArtistProfileSchema),
+  artistProfileControllers.getAdminArtistList
+)
+
 router.get(
   '/all',
   validateRequest(artistProfileValidations.getAllArtistProfileSchema),
