@@ -1,4 +1,4 @@
-import { accountRoutes } from '@app/modules/Account/account.routes'
+import { accountRoutes, accountRefreshRoutes } from '@app/modules/Account/account.routes'
 import { addressRoutes } from '@app/modules/Address/address.routes'
 import { artistBlockedDateRoutes } from '@app/modules/ArtistBlockedDate/artist-blocked-date.routes'
 import { artistProfileRoutes } from '@app/modules/ArtistProfile/artist-profile.routes'
@@ -102,6 +102,11 @@ const routes = [
   {
     path: '/accounts',
     route: accountRoutes,
+  },
+  {
+    // Servers configured with STRIPE_REFRESH_URL=.../account/refresh
+    path: '/account',
+    route: accountRefreshRoutes,
   },
   {
     path: '/payment-methods',

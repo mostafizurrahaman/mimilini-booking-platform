@@ -1,11 +1,12 @@
 import express, { type Router } from 'express'
-import { renderPaymentSuccess, renderPaymentCancel } from './payment-web.controllers'
+import { renderPaymentSuccess, renderPaymentCancel, renderOnboardingComplete } from './payment-web.controllers'
 
 const router: Router = express.Router()
 
 // Web pages for Stripe redirect
 router.get('/success', renderPaymentSuccess)
 router.get('/cancel', renderPaymentCancel)
+router.get('/onboarding-complete', renderOnboardingComplete)
 
 export const paymentWebRoutes: Router = router
 

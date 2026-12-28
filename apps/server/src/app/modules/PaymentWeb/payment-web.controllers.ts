@@ -414,3 +414,21 @@ export const renderDeleteAccountPage = (_req: Request, res: Response) => {
   )
   res.status(200).send(getBaseHtml('Delete Account', content))
 }
+
+// Page Stripe returns a professional to after onboarding (STRIPE_RETURN_URL)
+export const renderOnboardingComplete = (_req: Request, res: Response) => {
+  const content = `
+    <h1 style="font-size: 22px; margin-bottom: 12px;">Stripe details submitted</h1>
+    <p style="color: #64748B; line-height: 1.6;">
+      You can close this page and return to the ${siteName} app. Your payout account status
+      updates there once Stripe has checked your details.
+    </p>
+  `
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self' 'unsafe-inline' https: data:; img-src https: data:; font-src https: data:;"
+  )
+  res.status(200).send(getBaseHtml('Onboarding Complete', content))
+}
