@@ -4,6 +4,7 @@
 import httpStatus from 'http-status'
 import { ZodError } from 'zod'
 import configs from '../configs'
+import { logger } from '../libs/logger'
 import type { ErrorRequestHandler } from 'express'
 import {
   AppError,
@@ -62,12 +63,15 @@ const globalErrorHandler: ErrorRequestHandler = async (err, req, res, next) => {
     message = err?.message
   }
 
+  if (statusCode >= httpStatus.INTERNAL_SERVER_ERROR) logger.error(err?.stack || err)
+
   return res.status(statusCode).send({
     success: false,
     message,
     errorSources,
     // err,
-    stack: configs.nodeEnv === 'development' ? err.stack : null,
+    // The deployed server also runs as `development`, so only `local` exposes the stack.
+    ...(configs.nodeEnv === 'local' && { stack: err.stack }),
   })
 }
 
