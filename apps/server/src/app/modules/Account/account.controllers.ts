@@ -27,7 +27,7 @@ const getAccountById = catchAsync(async (req, res) => {
   })
 })
 const refreshAccount = catchAsync(async (req, res) => {
-  const url = await accountServices.refreshStripeConnect(req.query.account as string)
+  const url = await accountServices.refreshStripeConnect(req.query.token as string)
 
   res.redirect(url)
 })

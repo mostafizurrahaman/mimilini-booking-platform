@@ -2,7 +2,12 @@ import { Account, accountStatus, ArtistProfile, type IUser } from '@repo/db'
 import httpStatus from 'http-status'
 import { AppError } from '@repo/shared'
 
-import { createStripeAccount, regenerateConnectedAccountLink, stripe } from '@app/libs/stripe'
+import {
+  createStripeAccount,
+  readStripeRefreshToken,
+  regenerateConnectedAccountLink,
+  stripe,
+} from '@app/libs/stripe'
 
 // ? 1. Connect Stripe Account :
 const connectStripeAccount = async (user: IUser) => {
@@ -95,8 +100,8 @@ const getAccountById = async (user: IUser) => {
 }
 
 // ?. Refresh url:
-const refreshStripeConnect = async (account: string) => {
-  return regenerateConnectedAccountLink(account)
+const refreshStripeConnect = async (token: string) => {
+  return regenerateConnectedAccountLink(readStripeRefreshToken(token))
 }
 
 export const accountServices = {

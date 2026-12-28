@@ -14,6 +14,7 @@ import {
 } from '@repo/db'
 import { uploadMultipleFileToS3 } from 'packages/media-hub/src'
 import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
+import { assertBookingParticipant } from '@app/libs/booking-access'
 import { notificationServices } from '../Notification/notification.services'
 
 interface ICreateBugReportPayload {
@@ -32,15 +33,6 @@ const createBugReport = async (
   payload: ICreateBugReportPayload,
   files?: Express.Multer.File[]
 ) => {
-  const attachments: string[] = Array.isArray(payload.attachments) ? [...payload.attachments] : []
-
-  if (files && files.length > 0) {
-    const uploaded = await uploadMultipleFileToS3(files, AWS_FOLDER_NAMES.BugAttachments)
-    if (uploaded && uploaded.length > 0) {
-      attachments.push(...uploaded.map((u) => u.url))
-    }
-  }
-
   let bookingId: Types.ObjectId | null = null
   if (payload.booking) {
     if (isValidObjectId(payload.booking)) {
@@ -51,6 +43,19 @@ const createBugReport = async (
       if (foundBooking) {
         bookingId = foundBooking._id as Types.ObjectId
       }
+    }
+  }
+
+  if (bookingId && user.role !== 'admin' && user.role !== 'super_admin') {
+    await assertBookingParticipant(bookingId, user._id)
+  }
+
+  const attachments: string[] = Array.isArray(payload.attachments) ? [...payload.attachments] : []
+
+  if (files && files.length > 0) {
+    const uploaded = await uploadMultipleFileToS3(files, AWS_FOLDER_NAMES.BugAttachments)
+    if (uploaded && uploaded.length > 0) {
+      attachments.push(...uploaded.map((u) => u.url))
     }
   }
 

@@ -1,3 +1,5 @@
+import { randomInt } from 'crypto'
+
 export interface GenerateOtpOptions {
   length?: number
   numericOnly?: boolean
@@ -33,7 +35,7 @@ export const generateOtp = ({
 
   let otp = ''
   for (let i = 0; i < length; i++) {
-    otp += chars.charAt(Math.floor(Math.random() * chars.length))
+    otp += chars.charAt(randomInt(chars.length))
   }
 
   return otp

@@ -47,6 +47,7 @@ router.get(
 
 router.delete(
   '/:id',
+  auth(AuthRoles.ARTIST, AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   validateRequest(availabilityValidations.deleteAvailabilityByIdSchema),
   availabilityControllers.deleteAvailabilityById
 )

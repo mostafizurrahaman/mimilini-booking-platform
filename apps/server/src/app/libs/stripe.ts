@@ -9,7 +9,7 @@ import {
 } from '@repo/db'
 import Stripe from 'stripe'
 import httpStatus from 'http-status'
-import { AppError } from '@repo/shared'
+import { AppError, createToken, verifyToken } from '@repo/shared'
 import type { Request } from 'express'
 import type { Types } from 'mongoose'
 import { formatPhoneNumber } from './format-phone'
@@ -82,10 +82,25 @@ export const createStripeAccount = async (
 }
 
 // ? Regenerate ACCOUNT LINK:
+// Separate key, so this token can never pass as a login token
+const refreshLinkSecret = () => `${configs.jwt.accessToken.secret}:stripe-refresh`
+
+/** Proves who may reopen onboarding: /accounts/refresh is opened by Stripe, without a login. */
+export const createStripeRefreshToken = (account: string) =>
+  createToken({ account } as any, refreshLinkSecret(), '24h')
+
+export const readStripeRefreshToken = (token: string): string => {
+  const { account } = verifyToken(token, refreshLinkSecret()) as unknown as { account?: string }
+  if (!account) {
+    throw new AppError(httpStatus.UNAUTHORIZED, 'Invalid onboarding link.')
+  }
+  return account
+}
+
 export const regenerateConnectedAccountLink = async (account: string) => {
   const result = await stripe.accountLinks.create({
     account,
-    refresh_url: `${configs.stripe.refresh_url}?account=${account}`,
+    refresh_url: `${configs.stripe.refresh_url}?token=${createStripeRefreshToken(account)}`,
     return_url: configs.stripe.return_url!,
     type: 'account_onboarding',
   })

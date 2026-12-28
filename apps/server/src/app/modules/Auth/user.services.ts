@@ -54,6 +54,41 @@ import { getNewOtp } from '@app/libs/get-new-otp'
 import { logger } from '@app/libs/logger'
 import { stripe } from '@app/libs/stripe'
 
+/** Overwrites an unverified signup with what was just submitted. */
+const replacePendingSignup = async (
+  existingUser: IUser,
+  payload: ISignUpSchemaType,
+  profileImage?: TMulterFile
+) => {
+  const { name, password, role } = payload
+  const isCustomer = role === 'customer'
+
+  const profileImageUrl = profileImage
+    ? (await uploadSingleFileToS3(profileImage, AWS_FOLDER_NAMES.ProfileImage)).url
+    : undefined
+
+  await User.updateOne(
+    { _id: existingUser._id, status: AuthStatus.PENDING, isOtpVerified: false },
+    {
+      $set: {
+        name,
+        passwordHash: await hashPassword(password, configs.passwordSoltRound),
+        role: isCustomer ? AuthRoles.CUSTOMER : AuthRoles.ARTIST,
+        verificationStatus: isCustomer ? verificationStatus.VERIFIED : verificationStatus.PENDING,
+        isProfileCompleted: isCustomer,
+        ...(profileImageUrl ? { profileImage: profileImageUrl } : {}),
+      },
+      ...(profileImageUrl ? {} : { $unset: { profileImage: '' } }),
+    }
+  )
+
+  if (existingUser.profileImage) {
+    deleteSingleFileFromS3(existingUser.profileImage).catch((error) =>
+      logger.warn('Failed to delete replaced signup image', error)
+    )
+  }
+}
+
 // 1. Signup
 const signUp = async (payload: ISignUpSchemaType, profileImage: TMulterFile) => {
   const { name, email, password, role } = payload
@@ -70,11 +105,22 @@ const signUp = async (payload: ISignUpSchemaType, profileImage: TMulterFile) => 
         )
 
       case AuthStatus.PENDING: {
+        if (existingUser.isOtpVerified) {
+          throw new AppError(
+            httpStatus.CONFLICT,
+            'An account with this email already exists. Please log in.'
+          )
+        }
+
+        // Throws during the cooldown, before anything on the account changes
         const otp = await getNewOtp({
           userId: existingUser._id,
           type: otpTypes.SIGNUP,
           checkCooldown: true,
         })
+
+        // Whoever proves the email gets the latest submission, not an older one
+        await replacePendingSignup(existingUser, payload, profileImage)
 
         const htmlTemplate = await renderEmail(
           SignupOTPEmail({
@@ -1398,6 +1444,22 @@ const deleteAccount = async (userInfo: IUser, payload: IDeleteAccountType) => {
     throw new AppError(
       httpStatus.CONFLICT,
       'You have active bookings. Please complete or cancel them before deleting your account.'
+    )
+  }
+
+  // Signing releases the artist's payout, so an unsigned completed service is still open
+  const hasUnsignedBooking = await Booking.exists({
+    $or: [{ customer: user._id }, { artist: user._id }],
+    status: BOOKING_STATUS.COMPLETED,
+    // Only recent ones: a client who never signs must not block deletion for good
+    'completionDetails.completedAt': { $gte: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000) },
+    'completionDetails.signedAt': null,
+    'completionDetails.payoutTransferredAt': null,
+  })
+  if (hasUnsignedBooking) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'A completed booking is still waiting for the client signature. It must be signed before this account can be deleted.'
     )
   }
 

@@ -22,6 +22,7 @@ import { Types } from 'mongoose'
 import { uploadMultipleFileToS3 } from 'packages/media-hub/src'
 import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import { logger } from '@app/libs/logger'
+import { assertBookingParticipant } from '@app/libs/booking-access'
 import { notificationServices } from '../Notification/notification.services'
 
 const ACTIVE_BOOKING_STATUSES = [
@@ -200,6 +201,11 @@ const resolveOrCreateChatDoc = async (
     } else {
       supportUserId = userId
       supportUserRole = user.role
+    }
+
+    // The booking must belong to the client/professional this support chat is about
+    if (payload.bookingId) {
+      await assertBookingParticipant(payload.bookingId, supportUserId)
     }
 
     chat = await Chat.findOne({

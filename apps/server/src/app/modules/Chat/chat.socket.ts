@@ -20,6 +20,7 @@ import {
   registerUserSocket,
   unregisterUserSocket,
 } from './chat.services'
+import { assertBookingParticipant } from '@app/libs/booking-access'
 
 let io: SocketIOServer | null = null
 
@@ -373,6 +374,9 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
         const payload = parsePayload<{ bookingId?: string }>(rawPayload)
         if (!payload.bookingId) {
           throw new Error('bookingId is required to join a booking room')
+        }
+        if (user.role !== AuthRoles.ADMIN && user.role !== AuthRoles.SUPER_ADMIN) {
+          await assertBookingParticipant(payload.bookingId, user._id)
         }
         const roomName = `booking:${String(payload.bookingId)}`
         await socket.join(roomName)
