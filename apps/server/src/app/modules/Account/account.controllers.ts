@@ -1,3 +1,4 @@
+import { renderOnboardingLinkExpired } from '../PaymentWeb/payment-web.controllers'
 import { catchAsync, sendResponse } from '@repo/shared'
 import httpStatus from 'http-status'
 import { accountServices } from './account.services'
@@ -27,7 +28,14 @@ const getAccountById = catchAsync(async (req, res) => {
   })
 })
 const refreshAccount = catchAsync(async (req, res) => {
-  const url = await accountServices.refreshStripeConnect(req.query.token as string)
+  let url: string
+  try {
+    url = await accountServices.refreshStripeConnect(req.query.token as string)
+  } catch (error: any) {
+    // Opened by Stripe in a browser, so a bad link gets a page, not JSON
+    if (error?.statusCode === 401) return renderOnboardingLinkExpired(res)
+    throw error
+  }
 
   res.redirect(url)
 })

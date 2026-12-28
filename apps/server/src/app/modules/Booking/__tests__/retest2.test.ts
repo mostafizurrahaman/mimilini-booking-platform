@@ -7,6 +7,7 @@ import { Booking, BookingHistory, PaymentTransaction } from '@repo/db'
 import { stripe } from '@app/libs/stripe'
 import { bookingServices } from '../booking.services'
 import { stripeServices } from '../../stripe/stripe.services'
+import { withArtistLock } from '../../../libs/artist-lock'
 import { quoteValidations } from '../../Quote/quote.validations'
 
 afterEach(() => mock.restoreAll())
@@ -98,5 +99,73 @@ describe('quote timeline text for the customer', () => {
         'Part of your payment was sent to your professional as an advance',
       ]
     )
+  })
+})
+
+describe('quote timeline text for the professional', () => {
+  it('does not say "Booking Accepted" when a price is only sent', async () => {
+    // Saved exactly as the old code saved them
+    const rows = [
+      {
+        milestone: 'artist_accepted',
+        title: 'Quote sent',
+        description: 'Professional quoted $900 (ex GST).',
+        customerTitle: 'Quote received',
+        customerDescription: 'The professional sent a quote of $990 (incl. GST).',
+        artistTitle: 'Booking Accepted',
+        artistDescription: "You accepted Rahim's booking request",
+      },
+    ]
+    const chain: any = { sort: () => chain, populate: () => chain, lean: async () => rows }
+    mock.method(BookingHistory, 'find', () => chain)
+    const view = async (viewer: any) =>
+      (
+        await bookingServices.getBookingTimelineFromHistory(
+          { _id: 'booking1', customer: 'cust1', artist: 'artist1' },
+          viewer
+        )
+      )[0] as any
+
+    const artistView = await view({ _id: 'artist1', role: 'artist' })
+    assert.strictEqual(artistView.title, 'Quote sent')
+    assert.strictEqual(artistView.description, 'You quoted $900 (ex GST).')
+
+    const customerView = await view({ _id: 'cust1', role: 'customer' })
+    assert.strictEqual(customerView.title, 'Quote received')
+    assert.strictEqual(customerView.description, 'The professional sent a quote of $990 (incl. GST).')
+  })
+})
+
+describe("another booking's credit cannot shrink a balance", () => {
+  it('refunds an invoice payment that is smaller than the balance', async () => {
+    const refunds: any[] = []
+    mock.method(stripe.refunds, 'create', async (params: any) => {
+      refunds.push(params)
+      return {} as any
+    })
+    const status = await deliver({ amount_paid: 30000 }, [{ payment: { payment_intent: 'pi_1' } }])
+    assert.strictEqual(status, 'pending')
+    assert.deepStrictEqual(refunds, [{ payment_intent: 'pi_1' }])
+  })
+
+  it('does not void an invoice while another one is using the customer credit', async () => {
+    const calls: string[] = []
+    mock.method(stripe.invoices, 'retrieve', async () => ({ customer: 'cus_1' }) as any)
+    mock.method(stripe.invoices, 'voidInvoice', async () => {
+      calls.push('void')
+      return { customer: 'cus_1' } as any
+    })
+    mock.method(stripe.customers, 'retrieve', async () => ({ balance: 0 }) as any)
+
+    let finish = () => {}
+    const issuing = withArtistLock('stripe-credit:cus_1', async () => {
+      await new Promise<void>((resolve) => (finish = resolve))
+      calls.push('issued')
+    })
+    const voiding = bookingServices.voidOrCreditNoteInvoice('in_1', 'BK-TEST-0002')
+    await new Promise((resolve) => setImmediate(resolve))
+    finish()
+    await Promise.all([issuing, voiding])
+    assert.deepStrictEqual(calls, ['issued', 'void'])
   })
 })

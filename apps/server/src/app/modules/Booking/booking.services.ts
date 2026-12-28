@@ -1163,11 +1163,35 @@ const createBookingUnlocked = async (user: IUser, input: ICreateBookingInput) =>
   }
 }
 
+/** Stripe's customer credit is shared by all their bookings: one invoice changes it at a time. */
+const withStripeCreditLock = <T>(stripeCustomerId: string, task: () => Promise<T>) =>
+  withArtistLock(`stripe-credit:${stripeCustomerId}`, task)
+
+/** Takes the same lock for a stretch of a longer function; call the result to let go. */
+const holdStripeCredit = (stripeCustomerId: string) =>
+  new Promise<() => void>((held) => {
+    void withStripeCreditLock(stripeCustomerId, () => new Promise<void>((done) => held(done)))
+  })
+
 const voidOrCreditNoteInvoice = async (
   invoiceId: string | null | undefined,
   bookingNumber: string
 ) => {
   if (!invoiceId) return
+
+  let owner: string | null = null
+  try {
+    const { customer } = await stripe.invoices.retrieve(invoiceId)
+    owner = typeof customer === 'string' ? customer : customer?.id || null
+  } catch (err: any) {
+    logger.warn(`Could not read invoice ${invoiceId} before cancelling it: ${err?.message}`)
+  }
+
+  const cancelInvoice = () => cancelStripeInvoice(invoiceId, bookingNumber)
+  await (owner ? withStripeCreditLock(owner, cancelInvoice) : cancelInvoice())
+}
+
+const cancelStripeInvoice = async (invoiceId: string, bookingNumber: string) => {
   let customerIdToClear: string | null = null
   try {
     const voided = await stripe.invoices.voidInvoice(invoiceId)
@@ -2932,6 +2956,7 @@ const issueCustomerStripeInvoice = async (booking: any) => {
     await customerInvoiceLocks.get(lockKey)?.catch(() => null)
   }
 
+  let releaseCredit = () => {}
   const task = (async () => {
     if (booking.stripeInvoiceId && booking.stripeInvoiceUrl && booking.stripeInvoicePdf) {
       return {
@@ -3071,6 +3096,9 @@ const issueCustomerStripeInvoice = async (booking: any) => {
           desiredCreditCents += Math.round(booking.platformCreditApplied * 100)
         }
       }
+
+      // Held until the invoice is finalized, so no other booking changes the credit in between
+      releaseCredit = await holdStripeCredit(stripeCustomerId)
 
       // Sync customer credit balance before draft creation so Stripe never double-deducts
       await syncCustomerCreditBalance(
@@ -3217,6 +3245,7 @@ const issueCustomerStripeInvoice = async (booking: any) => {
       )
 
       let finalizedInvoice = await stripe.invoices.finalizeInvoice(stripeInvoice.id)
+      releaseCredit()
 
       // Only mark invoice paid if the full balance is already captured (e.g. covered by credit)
       if (booking.balancePayment?.status === 'captured') {
@@ -3260,6 +3289,8 @@ const issueCustomerStripeInvoice = async (booking: any) => {
     } catch (err: any) {
       logger.error(`[Stripe Invoice] Failed to issue Customer Stripe invoice: ${err?.message}`)
       return null
+    } finally {
+      releaseCredit()
     }
   })()
 
@@ -5995,6 +6026,14 @@ const getTimelineRoleMessages = (params: {
 
   switch (params.milestone) {
     case BOOKING_TIMELINE_MILESTONE.BOOKING_CREATED:
+      if (t.toLowerCase() === 'quote requested') {
+        return {
+          customerTitle: 'Quote requested',
+          customerDescription: 'You asked for a quote. The professional will reply with a price.',
+          artistTitle: 'New Quote Request',
+          artistDescription: `${customerName} asked you for a quote`,
+        }
+      }
       return {
         customerTitle: 'Booking request submitted',
         customerDescription: 'Booking request submitted',
@@ -6003,6 +6042,15 @@ const getTimelineRoleMessages = (params: {
       }
 
     case BOOKING_TIMELINE_MILESTONE.ARTIST_ACCEPTED:
+      // Sending a price is not accepting: the client has not agreed to anything yet
+      if (t.toLowerCase() === 'quote sent') {
+        return {
+          customerTitle: 'Quote received',
+          customerDescription: `${artistName} sent you a quote`,
+          artistTitle: 'Quote sent',
+          artistDescription: desc.replace(/^Professional quoted/, 'You quoted'),
+        }
+      }
       return {
         customerTitle: 'Booking Accepted',
         customerDescription: `${artistName} accepted your booking request`,
@@ -6426,8 +6474,13 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
     let customerTitle = roleMsgs.customerTitle
     let customerDescription = roleMsgs.customerDescription
     const isQuoteEntry = /advance released|quote accepted/i.test(item.title || '')
+    // Saved with the client's text only; the professional's saved text is the generic one
+    const isQuoteAsk = /^quote (sent|requested)$/i.test(item.title || '')
 
-    if (item.milestone === BOOKING_TIMELINE_MILESTONE.BOOKING_CREATED) {
+    if (isQuoteAsk) {
+      customerTitle = item.customerTitle || roleMsgs.customerTitle
+      customerDescription = item.customerDescription || roleMsgs.customerDescription
+    } else if (item.milestone === BOOKING_TIMELINE_MILESTONE.BOOKING_CREATED) {
       customerTitle = 'Booking request submitted'
       customerDescription = 'Booking request submitted'
     } else if (item.milestone === BOOKING_TIMELINE_MILESTONE.PAYMENT_COMPLETED) {
@@ -6450,9 +6503,9 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
       customerDescription = item.customerDescription || roleMsgs.customerDescription
     }
 
-    const artistTitle = (!isQuoteEntry && item.artistTitle) || roleMsgs.artistTitle
-    const artistDescription =
-      (!isQuoteEntry && item.artistDescription) || roleMsgs.artistDescription
+    const useSaved = !isQuoteEntry && !isQuoteAsk
+    const artistTitle = (useSaved && item.artistTitle) || roleMsgs.artistTitle
+    const artistDescription = (useSaved && item.artistDescription) || roleMsgs.artistDescription
     const systemTitle =
       item.title === 'Booking Created' ? 'Booking request submitted' : item.title
     const systemDescription =
