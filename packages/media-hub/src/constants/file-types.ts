@@ -7,7 +7,6 @@ export const IMAGE_EXTENSIONS = [
   'gif',
   'bmp',
   'tiff',
-  'svg',
   'heic',
   'avif',
 ] as const

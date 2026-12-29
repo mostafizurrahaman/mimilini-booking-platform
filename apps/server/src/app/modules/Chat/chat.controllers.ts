@@ -142,7 +142,7 @@ const markChatAsRead = catchAsync(async (req, res) => {
     markedCount: result.markedCount,
   }
 
-  emitMessagesReadRealtime(result.rawChat, readPayload)
+  if (!result.isObserver) emitMessagesReadRealtime(result.rawChat, readPayload)
 
   sendResponse(res, {
     success: true,

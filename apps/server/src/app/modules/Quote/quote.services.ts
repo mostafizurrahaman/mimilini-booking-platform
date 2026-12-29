@@ -30,6 +30,7 @@ import { logger } from '@app/libs/logger'
 import { notificationServices } from '../Notification/notification.services'
 import { emitBookingStatusUpdate } from '../Chat/chat.socket'
 import { bookingServices } from '../Booking/booking.services'
+import { sendBookingConfirmationEmail } from '../Booking/booking.emails'
 import {
   calculateDistanceKm,
   calculateQuoteBreakdown,
@@ -945,6 +946,7 @@ const acceptQuote = async (
     ])
 
     emitBookingStatusUpdate(confirmed)
+    void sendBookingConfirmationEmail(confirmed)
     return { booking: confirmed, breakdown, schedule: buildSchedule(confirmed) }
   } finally {
     acceptLocks.delete(id)

@@ -129,8 +129,17 @@ export const calculateBookingBreakdown = (
   // 6. Platform Facilitation Commission & GST on Commission
   // Commission is charged strictly on servicePrice (Core Service Value).
   // Travel Fee and Parking Fee are 100% direct cost pass-through reimbursements to the artist.
-  const platformCommissionAmount = round2(servicePrice * (platformCommissionPercent / 100))
-  const platformCommissionGst = round2(platformCommissionAmount * (gstPercent / 100))
+  let platformCommissionAmount = round2(servicePrice * (platformCommissionPercent / 100))
+  let platformCommissionGst = round2(platformCommissionAmount * (gstPercent / 100))
+
+  // A professional's own code comes out of their payout; an admin offer is platform funded.
+  const artistDiscount = promo?.isAdminOffer === false ? discountAmount : 0
+  // The platform cannot take more commission than such a booking brings in
+  const collectible = round2(subtotal - artistDiscount)
+  if (artistDiscount > 0 && round2(platformCommissionAmount + platformCommissionGst) > collectible) {
+    platformCommissionAmount = round2(collectible / (1 + gstPercent / 100))
+    platformCommissionGst = round2(collectible - platformCommissionAmount)
+  }
   const totalPlatformEarnings = round2(platformCommissionAmount + platformCommissionGst)
 
   // 7. Stripe Processing Fees (Australia: 1.65% + $0.30 AUD)
@@ -146,8 +155,10 @@ export const calculateBookingBreakdown = (
 
   // 8. Artist Net Payout
   // Artist Gross = subtotal (gross + service GST)
-  // Deductions = platform total earnings + stripe balance fee
-  const artistNetPayout = round2(Math.max(0, subtotal - totalPlatformEarnings - stripeBalanceFee))
+  // Deductions = own promo discount + platform total earnings + stripe balance fee
+  const artistNetPayout = round2(
+    Math.max(0, subtotal - artistDiscount - totalPlatformEarnings - stripeBalanceFee)
+  )
 
   return {
     servicePrice,
@@ -171,6 +182,93 @@ export const calculateBookingBreakdown = (
     stripeBalanceFee,
     artistNetPayout,
   }
+}
+
+/**
+ * How much of a saved booking's discount came out of the professional's payout, read back
+ * from the stored amounts (0 for admin offers and for bookings made before this rule).
+ */
+export const artistFundedDiscount = (booking: any): number => {
+  if (!(booking.discountAmount > 0)) return 0
+  const payoutWithoutIt = round2(
+    (booking.grossAmount || 0) +
+      (booking.gstAmount || 0) -
+      (booking.platformCommissionAmount || 0) -
+      (booking.platformCommissionGst || 0) -
+      (booking.stripeBalanceFee || 0)
+  )
+  const gap = round2(payoutWithoutIt - (booking.artistNetPayout || 0))
+  return gap > 0.01 ? Math.min(booking.discountAmount, gap) : 0
+}
+
+/** What the platform takes and the professional gets, including the professional's own documents. */
+const PROFESSIONAL_ONLY_FIELDS = [
+  'artistNetPayout',
+  'artistPayout',
+  'artistNetShare',
+  'platformCommissionPercentage',
+  'platformCommissionAmount',
+  'platformCommissionGst',
+  'totalPlatformEarnings',
+  'stripeInitialFee',
+  'stripeBalanceFee',
+  'stripeAdvanceFee',
+  'stripeFeeBorne',
+  'advanceNetToArtist',
+  'marketplaceFee',
+  'marketplaceFeeGst',
+  'artistStripeInvoiceId',
+  'artistStripeInvoiceUrl',
+  'artistStripeInvoicePdf',
+  'artistCustomPdf',
+]
+
+/**
+ * A response as this viewer may see it: admin notes are for admins, money between the platform
+ * and the professional is for that professional and admins. Returns a copy.
+ */
+export const forViewer = <T>(data: T, user?: { _id?: any; role?: string | undefined } | null): T => {
+  if (data == null || user?.role === 'admin' || user?.role === 'super_admin') return data
+  const viewerId = user?._id ? String(user._id) : null
+  const strip = (node: any, isProfessional: boolean) => {
+    if (!node || typeof node !== 'object') return
+    // Whose booking this is decides it: a professional can also book someone else
+    const owner = node.artist ?? node.booking?.artist
+    const ownerId = typeof owner === 'string' ? owner : owner?._id || owner?.id
+    const mayKeep = ownerId ? String(ownerId) === viewerId : isProfessional
+    if (!mayKeep) for (const field of PROFESSIONAL_ONLY_FIELDS) delete node[field]
+    for (const child of Object.values(node)) strip(child, mayKeep)
+  }
+  const copy = hideAdminNotes(data, user?.role)
+  strip(copy, user?.role === 'artist')
+  return copy
+}
+
+/**
+ * What a cancelled booking still pays the professional: their part of a late cancellation
+ * (`cancellationFeeCharged` is the kept deposit plus that part), otherwise nothing.
+ */
+export const cancelledArtistPayout = (booking: any): number =>
+  booking.depositForfeited
+    ? round2(
+        Math.max(0, (booking.cancellationFeeCharged || 0) - (booking.initialPayment?.amount || 0))
+      )
+    : 0
+
+/** Admin internal notes never leave the server for anyone but an admin. */
+export const hideAdminNotes = <T>(data: T, role?: string): T => {
+  if (data == null || role === 'admin' || role === 'super_admin') return data
+  return JSON.parse(
+    JSON.stringify(data, (key, value) => (key === 'adminNotes' ? undefined : value))
+  )
+}
+
+/** A reschedule nobody answered dies with the booking. */
+export const closePendingReschedule = (booking: any) => {
+  if (booking.rescheduleRequest?.status !== 'pending') return
+  booking.rescheduleRequest.status = 'declined'
+  booking.rescheduleRequest.respondedAt = new Date()
+  booking.rescheduleRequest.declineReason = 'Closed: the booking is no longer open'
 }
 
 /**
@@ -469,19 +567,32 @@ export const calculateDistanceKm = (
  */
 export const resolveFinalDisplayedPdfUrl = (
   booking: any,
-  role?: string
+  role?: string,
+  viewerId?: unknown
 ): {
   finalDisplayedPdfUrl: string | null
   pdfType: 'invoice' | 'rcti' | 'receipt' | 'credit_note' | null
   label: string
 } => {
-  const isArtist = role === 'artist'
+  // A professional who booked someone else is the customer of that booking
+  const artistId = booking.artist?._id || booking.artist
+  const isArtist =
+    role === 'artist' && (!viewerId || !artistId || String(artistId) === String(viewerId))
   const isCancelled =
     booking.status === 'cancelled' ||
     booking.status === 'declined' ||
     booking.status === 'no_show'
 
-  // 1. Cancelled / Declined bookings -> Show Credit Note (if exists) or customer invoice
+  // 1. Cancelled / Declined bookings -> Show Credit Note (if exists) or customer invoice.
+  // The professional never gets the client's documents: only their own (below).
+  if (isCancelled && isArtist) {
+    const ownUrl = booking.artistCustomPdf || booking.artistStripeInvoicePdf || null
+    return {
+      finalDisplayedPdfUrl: ownUrl,
+      pdfType: ownUrl ? 'rcti' : null,
+      label: ownUrl ? 'Professional Adjustment Note / RCTI' : 'No Document',
+    }
+  }
   if (isCancelled) {
     const creditNoteUrl =
       booking.customCreditNotePdf || booking.creditNotePdfUrl || null

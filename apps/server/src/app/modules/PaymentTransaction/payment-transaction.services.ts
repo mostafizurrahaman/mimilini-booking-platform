@@ -5,8 +5,15 @@ import {
   type TPaymentStatus,
   type TPaymentTransactionType,
 } from '@repo/db'
+import { escapeRegex } from '@app/libs/escape-regex'
 import moment from 'moment-timezone'
 import { Types } from 'mongoose'
+import {
+  ADVANCE_REVERSAL_ID,
+  CLIENT_ROWS,
+  NO_SHOW_PAYOUT_ID,
+  PAYOUT_TYPES,
+} from './payment-transaction.utils'
 
 export interface ITransactionQuery {
   page?: string | number
@@ -29,9 +36,9 @@ const getCustomerTransactions = async (
   const limit = Math.max(1, Math.min(100, Number(query.limit || 10)))
   const skip = (page - 1) * limit
 
-  const filter: Record<string, unknown> = {
-    user: new Types.ObjectId(String(userId)),
-  }
+  // Payout rows carry the client's id too, but that money is the professional's
+  const own = { user: new Types.ObjectId(String(userId)), $and: [CLIENT_ROWS] }
+  const filter: Record<string, unknown> = { ...own }
 
   if (query.status) {
     filter.status = query.status
@@ -53,7 +60,7 @@ const getCustomerTransactions = async (
   }
 
   if (query.searchTerm && query.searchTerm.trim()) {
-    const term = query.searchTerm.trim()
+    const term = escapeRegex(query.searchTerm.trim())
     filter.$or = [
       { transactionId: { $regex: term, $options: 'i' } },
       { stripePaymentIntentId: { $regex: term, $options: 'i' } },
@@ -79,7 +86,7 @@ const getCustomerTransactions = async (
       .lean(),
     PaymentTransaction.countDocuments(filter),
     PaymentTransaction.aggregate([
-      { $match: { user: new Types.ObjectId(String(userId)) } },
+      { $match: own },
       {
         $group: {
           _id: null,
@@ -169,7 +176,7 @@ const getArtistTransactions = async (
   }
 
   if (query.searchTerm && query.searchTerm.trim()) {
-    const term = query.searchTerm.trim()
+    const term = escapeRegex(query.searchTerm.trim())
     filter.$or = [
       { transactionId: { $regex: term, $options: 'i' } },
       { stripeTransferId: { $regex: term, $options: 'i' } },
@@ -196,13 +203,24 @@ const getArtistTransactions = async (
     PaymentTransaction.countDocuments(filter),
     PaymentTransaction.aggregate([
       { $match: { artist: new Types.ObjectId(String(artistId)) } },
+      // Only payouts count: the client's balance row repeats the same artistNetShare
+      {
+        $addFields: {
+          isPayout: {
+            $or: [
+              { $in: ['$type', PAYOUT_TYPES] },
+              { $regexMatch: { input: '$transactionId', regex: NO_SHOW_PAYOUT_ID } },
+            ],
+          },
+        },
+      },
       {
         $group: {
           _id: null,
-          totalEarnings: {
+          paidOut: {
             $sum: {
               $cond: [
-                { $eq: ['$status', PAYMENT_STATUS.SUCCEEDED] },
+                { $and: ['$isPayout', { $eq: ['$status', PAYMENT_STATUS.SUCCEEDED] }] },
                 '$artistNetShare',
                 0,
               ],
@@ -211,21 +229,17 @@ const getArtistTransactions = async (
           pendingPayout: {
             $sum: {
               $cond: [
-                { $eq: ['$status', PAYMENT_STATUS.PENDING] },
+                { $and: ['$isPayout', { $eq: ['$status', PAYMENT_STATUS.PENDING] }] },
                 '$artistNetShare',
                 0,
               ],
             },
           },
-          totalTransferred: {
+          // Quote advances taken back again
+          reversed: {
             $sum: {
               $cond: [
-                {
-                  $and: [
-                    { $eq: ['$type', PAYMENT_TRANSACTION_TYPE.STRIPE_TRANSFER] },
-                    { $eq: ['$status', PAYMENT_STATUS.SUCCEEDED] },
-                  ],
-                },
+                { $regexMatch: { input: '$transactionId', regex: ADVANCE_REVERSAL_ID } },
                 '$amount',
                 0,
               ],
@@ -236,11 +250,13 @@ const getArtistTransactions = async (
     ]),
   ])
 
+  const money = (value = 0) => Math.round((Math.max(0, value) + Number.EPSILON) * 100) / 100
+  const totals = summaryAgg[0] || {}
   const summary = {
-    totalEarnings: Math.round(((summaryAgg[0]?.totalEarnings || 0) + Number.EPSILON) * 100) / 100,
-    pendingPayout: Math.round(((summaryAgg[0]?.pendingPayout || 0) + Number.EPSILON) * 100) / 100,
-    totalTransferred:
-      Math.round(((summaryAgg[0]?.totalTransferred || 0) + Number.EPSILON) * 100) / 100,
+    totalEarnings: money((totals.paidOut || 0) - (totals.reversed || 0)),
+    pendingPayout: money(totals.pendingPayout),
+    // Every payout that reached the professional, as in the admin withdrawals tab
+    totalTransferred: money((totals.paidOut || 0) - (totals.reversed || 0)),
     currency: 'AUD',
   }
 

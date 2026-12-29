@@ -1,3 +1,4 @@
+import { escapeRegex } from '@app/libs/escape-regex'
 import {
   Banner,
   bannerSearchableFields,
@@ -233,7 +234,7 @@ const getAllBanner = async (query: TGetAllBannerQueryParamsType) => {
     pipeline.push({
       $match: {
         $or: bannerSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })
@@ -292,51 +293,14 @@ const getAllActiveBanner = async (query: TGetAllActiveBannerQueryParamsType) => 
     },
   })
 
-  pipeline.push(
-    {
-      $lookup: {
-        from: 'users',
-        localField: 'user',
-        foreignField: '_id',
-        as: 'userDetails',
-        pipeline: [
-          {
-            $project: {
-              userId: '$_id',
-              userName: '$name',
-              userEmail: '$email',
-            },
-          },
-        ],
-      },
-    },
-    {
-      $unwind: {
-        path: '$userDetails',
-        preserveNullAndEmptyArrays: true,
-      },
-    }
-  )
-
-  pipeline.push({
-    $addFields: {
-      userId: '$userDetails._id',
-      userName: '$userDetails.userName',
-      userEmail: '$userDetails.userEmail',
-    },
-  })
-
-  pipeline.push({
-    $project: {
-      userDetails: 0,
-    },
-  })
+  // Public list: the admin who made a banner is not named
+  pipeline.push({ $addFields: { userId: '$user' } })
 
   if (searchTerm) {
     pipeline.push({
       $match: {
         $or: bannerSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })

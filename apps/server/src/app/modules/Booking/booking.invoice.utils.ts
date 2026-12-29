@@ -1,6 +1,7 @@
 import type { IBookingDoc } from '@repo/db'
 import moment from 'moment-timezone'
 import configs from '@app/configs'
+import { artistFundedDiscount, cancelledArtistPayout, round2 } from './booking.utils'
 
 export interface IBookingTaxInvoice {
   invoiceTitle: 'TAX INVOICE'
@@ -25,10 +26,11 @@ export interface IBookingTaxInvoice {
     name: string
     country: 'Australia'
     email?: string
-    commissionPercentage: number
-    commissionAmount: number
-    commissionGst: number
-    totalPlatformFee: number
+    // Commission figures are between the platform and the professional: not sent to customers
+    commissionPercentage?: number
+    commissionAmount?: number
+    commissionGst?: number
+    totalPlatformFee?: number
   }
 
   // Customer
@@ -53,7 +55,7 @@ export interface IBookingTaxInvoice {
     stripeGstTaxRateId?: string | null
     gstRatePercentage: number
     serviceGstAmount: number
-    platformCommissionGst: number
+    platformCommissionGst?: number
     totalGstAmount: number
     gstIncludedInTotal: boolean
   }
@@ -66,7 +68,7 @@ export interface IBookingTaxInvoice {
     totalBookingPrice: number
     initialDepositPaid: number
     balanceDueAmount: number
-    artistNetPayout: number
+    artistNetPayout?: number
   }
 
   // Payment Timeline
@@ -96,7 +98,8 @@ export interface IBookingTaxInvoice {
  */
 export const generateBookingTaxInvoice = (
   booking: any,
-  gstRatePercentage: number = 10
+  gstRatePercentage: number = 10,
+  includePlatformFigures: boolean = false
 ): IBookingTaxInvoice => {
   const artist = booking.artist || {}
   const artistProfile = booking.artistProfile || {}
@@ -163,11 +166,15 @@ export const generateBookingTaxInvoice = (
       name: configs.site?.name || 'Stunner alert',
       email: 'support@stunneralert.com.au',
       country: 'Australia',
-      commissionPercentage: booking.platformCommissionPercentage || 20,
-      commissionAmount: booking.platformCommissionAmount || 0,
-      commissionGst: booking.platformCommissionGst || 0,
-      totalPlatformFee:
-        (booking.platformCommissionAmount || 0) + (booking.platformCommissionGst || 0),
+      ...(includePlatformFigures
+        ? {
+            commissionPercentage: booking.platformCommissionPercentage || 20,
+            commissionAmount: booking.platformCommissionAmount || 0,
+            commissionGst: booking.platformCommissionGst || 0,
+            totalPlatformFee:
+              (booking.platformCommissionAmount || 0) + (booking.platformCommissionGst || 0),
+          }
+        : {}),
     },
 
     buyer: {
@@ -187,8 +194,11 @@ export const generateBookingTaxInvoice = (
       stripeGstTaxRateId: booking.stripeGstTaxRateId || null,
       gstRatePercentage,
       serviceGstAmount: booking.gstAmount || 0,
-      platformCommissionGst: booking.platformCommissionGst || 0,
-      totalGstAmount: (booking.gstAmount || 0) + (booking.platformCommissionGst || 0),
+      ...(includePlatformFigures
+        ? { platformCommissionGst: booking.platformCommissionGst || 0 }
+        : {}),
+      // Only the GST the customer was charged; commission GST is part of that price, not extra
+      totalGstAmount: booking.gstAmount || 0,
       gstIncludedInTotal: true,
     },
 
@@ -199,7 +209,7 @@ export const generateBookingTaxInvoice = (
       totalBookingPrice: booking.totalBookingPrice,
       initialDepositPaid: booking.initialPayment?.amount || 0,
       balanceDueAmount: booking.balancePayment?.amount || 0,
-      artistNetPayout: booking.artistNetPayout || 0,
+      ...(includePlatformFigures ? { artistNetPayout: booking.artistNetPayout || 0 } : {}),
     },
 
     payments: {
@@ -353,7 +363,15 @@ export interface IArtistRctiInvoice {
     platformCommissionGst: number
     totalPlatformDeduction: number
     stripeProcessingFeeBorne: number
+    promoDiscountFunded: number
     netArtistPayout: number
+  }
+
+  /** Set when the booking was closed and the professional gets less than the RCTI first showed */
+  adjustment?: {
+    originalNetPayout: number
+    reduction: number
+    reason: string
   }
 
   statement: string
@@ -372,6 +390,10 @@ export interface IArtistRctiInvoice {
 export const generateArtistRctiInvoice = (booking: any): IArtistRctiInvoice => {
   const artist = booking.artist || {}
   const artistProfile = booking.artistProfile || {}
+  const originalNetPayout = booking.artistNetPayout || 0
+  const isCancelled = booking.status === 'cancelled' || booking.status === 'declined'
+  const netArtistPayout = isCancelled ? cancelledArtistPayout(booking) : originalNetPayout
+  const reduction = round2(originalNetPayout - netArtistPayout)
 
   return {
     invoiceTitle: 'RECIPIENT CREATED TAX INVOICE (RCTI)',
@@ -409,8 +431,19 @@ export const generateArtistRctiInvoice = (booking: any): IArtistRctiInvoice => {
       totalPlatformDeduction:
         (booking.platformCommissionAmount || 0) + (booking.platformCommissionGst || 0),
       stripeProcessingFeeBorne: booking.stripeBalanceFee || 0,
-      netArtistPayout: booking.artistNetPayout || 0,
+      promoDiscountFunded: artistFundedDiscount(booking),
+      netArtistPayout,
     },
+
+    ...(reduction > 0
+      ? {
+          adjustment: {
+            originalNetPayout,
+            reduction,
+            reason: booking.cancellationReason || 'Booking cancelled',
+          },
+        }
+      : {}),
 
     statement:
       'Issued by Stunner Alert Pty Ltd under Australian Recipient Created Tax Invoice (RCTI) agreement. The recipient and supplier acknowledge that both are registered for GST where stated and agree that the recipient issues tax invoices in respect of the supplies.',

@@ -18,13 +18,21 @@ import {
   chatServices,
   getOnlineUserIds,
   registerUserSocket,
+  stripContactDetails,
   unregisterUserSocket,
 } from './chat.services'
+import { chatValidations } from './chat.validations'
+import type { ZodType } from 'zod'
 import { assertBookingParticipant } from '@app/libs/booking-access'
 
 let io: SocketIOServer | null = null
 
 export const getIO = (): SocketIOServer | null => io
+
+/** Ends every live socket of a user whose sessions are no longer valid. */
+export const disconnectUserSockets = (userId: unknown) => {
+  io?.in(`user:${String(userId)}`).disconnectSockets(true)
+}
 
 const extractSocketToken = (socket: Socket): string | null => {
   const authToken = socket.handshake.auth?.token
@@ -66,6 +74,17 @@ const parsePayload = <T = Record<string, unknown>>(raw: unknown): T => {
   return {} as T
 }
 
+/** Same limits as the REST routes. Clients may send null for a field they leave out. */
+const parseSocketBody = <T>(schema: ZodType<T>, payload: object): T => {
+  const result = schema.safeParse(
+    Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== null))
+  )
+  if (!result.success) {
+    throw new Error(result.error.issues[0]?.message ?? 'Invalid message')
+  }
+  return result.data
+}
+
 const emitTargetRooms = (chat: IChatDoc | Record<string, unknown>): string[] => {
   const rooms = new Set<string>()
   if (chat._id) {
@@ -101,9 +120,20 @@ export const emitNewMessageRealtime = (
 ) => {
   if (!io) return
   const rooms = emitTargetRooms(rawChat)
+  // Both payloads are built for the sender, so only admins may get them with contact details
+  const safeMessage = stripContactDetails(messagePayload)
+  const safeSummary = stripContactDetails(conversationSummary)
+
   for (const room of rooms) {
-    io.to(room).emit('chat:new_message', messagePayload)
-    io.to(room).emit('chat:conversation_updated', {
+    const isAdminRoom = room === 'role:admin'
+    // Admins of a support chat get their copy through role:admin
+    const target =
+      !isAdminRoom && rooms.includes('role:admin')
+        ? io.to(room).except('role:admin')
+        : io.to(room)
+
+    target.emit('chat:new_message', isAdminRoom ? messagePayload : safeMessage)
+    target.emit('chat:conversation_updated', {
       chatId: rawChat._id,
       chatType: rawChat.chatType,
       lastMessage: rawChat.lastMessage,
@@ -112,7 +142,7 @@ export const emitNewMessageRealtime = (
       unreadByArtist: rawChat.unreadByArtist,
       unreadByAdmin: rawChat.unreadByAdmin,
       unreadBySupportUser: rawChat.unreadBySupportUser,
-      conversation: conversationSummary,
+      conversation: isAdminRoom ? conversationSummary : safeSummary,
     })
   }
 }
@@ -428,7 +458,10 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
           images?: string[]
         }>(rawPayload)
 
-        const result = await chatServices.sendMessage(user, payload)
+        const result = await chatServices.sendMessage(
+          user,
+          parseSocketBody(chatValidations.sendMessageSchema.shape.body, payload) as typeof payload
+        )
 
         // Ensure sender socket is in the conversation room
         await socket.join(`chat:${String(result.rawChat._id)}`)
@@ -474,7 +507,7 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
           markedCount: result.markedCount,
         }
 
-        emitMessagesReadRealtime(result.rawChat, readPayload)
+        if (!result.isObserver) emitMessagesReadRealtime(result.rawChat, readPayload)
 
         const response = {
           success: true,
@@ -546,11 +579,13 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
           throw new Error('chatId, messageId, and text are required to edit a message')
         }
 
+        const { text } = parseSocketBody(chatValidations.editMessageSchema.shape.body, payload)
+
         const result = await chatServices.editMessage(
           user,
           payload.chatId,
           payload.messageId,
-          payload.text
+          text
         )
 
         emitMessageEditedRealtime(

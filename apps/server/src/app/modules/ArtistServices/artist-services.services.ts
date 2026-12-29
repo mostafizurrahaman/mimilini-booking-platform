@@ -17,6 +17,7 @@ import type {
   TGetMyAllServicesQueryParamsType,
 } from './artist-services.validations'
 import { formatQuery, getSlug } from '@app/libs'
+import { escapeRegex } from '@app/libs/escape-regex'
 
 const createArtistServices = async (user: IUserDoc, payload: TCreateArtistServicesPayloadType) => {
   const { category, name, durationMinutes, price, isActive, description } = payload
@@ -184,8 +185,21 @@ const togglePopular = async (user: IUserDoc, id: string) => {
   }
 }
 
-const getAllArtistServices = async (query: TGetAllArtistServicesQueryParamsType) => {
-  const { isFeatured, isActive, isPopular, artist, category } = query
+const getAllArtistServices = async (
+  query: TGetAllArtistServicesQueryParamsType,
+  isAdmin = false
+) => {
+  // Searching by email or phone would confirm contact details that are not shown
+  const searchFields = artistServicesSearchableFields.filter(
+    (field) => isAdmin || !/email|phone/i.test(field)
+  )
+  const { artist, category } = query
+  // $match does not cast, and the query arrives as "true" / "false" strings
+  const toBoolean = (value: unknown) =>
+    value === undefined ? undefined : String(value).trim().toLowerCase() === 'true'
+  const isFeatured = toBoolean(query.isFeatured)
+  const isActive = toBoolean(query.isActive)
+  const isPopular = toBoolean(query.isPopular)
   const {
     page = 1,
     limit = 10,
@@ -288,8 +302,8 @@ const getAllArtistServices = async (query: TGetAllArtistServicesQueryParamsType)
   if (searchTerm) {
     pipeline.push({
       $match: {
-        $or: artistServicesSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+        $or: searchFields.map((field) => ({
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })
@@ -320,11 +334,17 @@ const getAllArtistServices = async (query: TGetAllArtistServicesQueryParamsType)
   }
 }
 
-const getAllActiveArtistServices = (query: TGetAllActiveArtistServicesQueryParamsType) => {
-  return getAllArtistServices({
-    ...query,
-    isActive: true,
-  })
+const getAllActiveArtistServices = (
+  query: TGetAllActiveArtistServicesQueryParamsType,
+  isAdmin = false
+) => {
+  return getAllArtistServices(
+    {
+      ...query,
+      isActive: true,
+    },
+    isAdmin
+  )
 }
 
 const getMyArtistServices = (user: IUserDoc, query: TGetMyAllServicesQueryParamsType) => {

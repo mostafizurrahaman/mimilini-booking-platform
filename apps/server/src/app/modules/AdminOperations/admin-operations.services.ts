@@ -1,9 +1,15 @@
+import { escapeRegex } from '@app/libs/escape-regex'
 import { BUSINESS_TIMEZONE } from '@app/libs/timezone'
 import { Types, isValidObjectId } from 'mongoose'
 import httpStatus from 'http-status'
 import moment from 'moment-timezone'
 import { AppError } from '@repo/shared'
 import { reportServices } from '@app/modules/Report/report.services'
+import {
+  ADVANCE_REVERSAL_ID,
+  NO_SHOW_PAYOUT_ID,
+  PAYOUT_TYPES,
+} from '@app/modules/PaymentTransaction/payment-transaction.utils'
 import {
   ArtistProfile,
   ArtistServices,
@@ -24,6 +30,8 @@ import {
   verificationStatus,
   type IUser,
 } from '@repo/db'
+
+const round2 = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100
 
 const calcPercentageChange = (current: number, previous: number): string => {
   if (previous === 0) {
@@ -325,7 +333,7 @@ const getAdminRefunds = async (query: {
   }
 
   if (query.searchTerm && query.searchTerm.trim()) {
-    const term = query.searchTerm.trim()
+    const term = escapeRegex(query.searchTerm.trim())
     filterCond.$and = [
       {
         $or: [
@@ -544,7 +552,7 @@ const getRefundReportRows = async (
 ): Promise<[any[], number]> => {
   const [result] = await PaymentTransaction.aggregate([
     // ADVANCE-REVERSAL is money taken back from a professional, not a client refund
-    { $match: { status: PAYMENT_STATUS.REFUNDED, transactionId: { $not: /-ADVANCE-REVERSAL$/ } } },
+    { $match: { status: PAYMENT_STATUS.REFUNDED, transactionId: { $not: ADVANCE_REVERSAL_ID } } },
     {
       $unionWith: {
         coll: WalletLedger.collection.name,
@@ -593,7 +601,7 @@ const getRefundReportRows = async (
         ],
       },
     },
-    ...(searchTerm ? [{ $match: { transactionId: { $regex: searchTerm, $options: 'i' } } }] : []),
+    ...(searchTerm ? [{ $match: { transactionId: { $regex: escapeRegex(searchTerm), $options: 'i' } } }] : []),
     {
       $facet: {
         rows: [{ $sort: { createdAt: -1 } }, { $skip: skip }, { $limit: limit }],
@@ -607,6 +615,51 @@ const getRefundReportRows = async (
     { path: 'artist', select: 'name' },
   ])
   return [rows as unknown as any[], result?.total[0]?.count || 0]
+}
+
+/**
+ * Commissions tab: the deposit and the payout rows both carry the booking's commission, so each
+ * booking is listed once, from its first row.
+ */
+const getCommissionReportRows = async (
+  filter: Record<string, unknown>,
+  skip: number,
+  limit: number
+): Promise<[any[], number]> => {
+  const [result] = await PaymentTransaction.aggregate([
+    { $match: filter },
+    { $sort: { createdAt: 1 } },
+    { $group: { _id: { $ifNull: ['$booking', '$_id'] }, row: { $first: '$$ROOT' } } },
+    { $replaceRoot: { newRoot: '$row' } },
+    {
+      $facet: {
+        rows: [{ $sort: { createdAt: -1 } }, { $skip: skip }, { $limit: limit }],
+        total: [{ $count: 'count' }],
+      },
+    },
+  ])
+
+  const rows = await PaymentTransaction.populate(result?.rows || [], [
+    { path: 'user', select: 'name' },
+    { path: 'artist', select: 'name' },
+  ])
+  return [rows as unknown as any[], result?.total[0]?.count || 0]
+}
+
+/** How much of each quote advance on this page was later taken back, by release row id. */
+const getReversedAdvances = async (rows: any[]) => {
+  const ids = rows
+    .map((t) => String(t.transactionId))
+    .filter((id) => id.endsWith('-ADVANCE-RELEASE'))
+    .map((id) => id.replace(/RELEASE$/, 'REVERSAL'))
+  if (!ids.length) return new Map<string, number>()
+
+  const reversals = await PaymentTransaction.find({ transactionId: { $in: ids } })
+    .select('transactionId amount')
+    .lean()
+  return new Map(
+    reversals.map((r: any) => [r.transactionId.replace(/REVERSAL$/, 'RELEASE'), r.amount || 0])
+  )
 }
 
 /**
@@ -702,22 +755,26 @@ const getAdminFinanceOverview = async (query: {
     filterCond.transactionId = { $not: /-NO-SHOW-PAYOUT$/ }
   } else if (query.tab === 'commissions') {
     filterCond.marketplaceFee = { $gt: 0 }
+    // A penalty is not a commission
+    filterCond.type = { $ne: 'PENALTY' }
   } else if (query.tab === 'withdrawals') {
     // Money sent to professionals
     filterCond.$or = [
-      { type: { $in: ['STRIPE_TRANSFER', 'CANCELLATION_FEE'] }, status: { $ne: PAYMENT_STATUS.REFUNDED } },
-      { transactionId: /-NO-SHOW-PAYOUT$/ },
+      { type: { $in: PAYOUT_TYPES }, status: { $ne: PAYMENT_STATUS.REFUNDED } },
+      { transactionId: NO_SHOW_PAYOUT_ID },
     ]
   }
 
   if (query.searchTerm && query.searchTerm.trim()) {
-    filterCond.$and = [{ transactionId: { $regex: query.searchTerm.trim(), $options: 'i' } }]
+    filterCond.$and = [{ transactionId: { $regex: escapeRegex(query.searchTerm.trim()), $options: 'i' } }]
   }
 
   const [transactions, totalTxns] =
     query.tab === 'refunds'
       ? await getRefundReportRows(query.searchTerm?.trim(), skip, limit)
-      : await Promise.all([
+      : query.tab === 'commissions'
+        ? await getCommissionReportRows(filterCond, skip, limit)
+        : await Promise.all([
           PaymentTransaction.find(filterCond)
             .populate('user', 'name')
             .populate('artist', 'name')
@@ -728,15 +785,32 @@ const getAdminFinanceOverview = async (query: {
           PaymentTransaction.countDocuments(filterCond),
         ])
 
-  const reportRows = transactions.map((t: any) => ({
-    transactionId: t.transactionId,
-    type: TRANSACTION_LABELS[t.type] || 'Booking Payment',
-    customerArtist: `${(t.user as any)?.name || 'Client'} / ${(t.artist as any)?.name || 'Professional'}`,
-    amount: t.amount,
-    currency: t.currency || 'AUD',
-    date: moment(t.createdAt).format('MMM D, YYYY'),
-    status: t.status === PAYMENT_STATUS.SUCCEEDED ? 'Completed' : t.status,
-  }))
+  const reversed =
+    query.tab === 'withdrawals'
+      ? await getReversedAdvances(transactions)
+      : new Map<string, number>()
+
+  const reportRows = transactions.map((t: any) => {
+    let amount = t.amount
+    let status = t.status === PAYMENT_STATUS.SUCCEEDED ? 'Completed' : t.status
+    if (query.tab === 'commissions') amount = t.marketplaceFee
+    if (query.tab === 'withdrawals') {
+      // What the professional received and still holds, not the gross price stored in "amount"
+      const takenBack = reversed.get(t.transactionId) || 0
+      amount = takenBack ? round2(Math.max(0, t.artistNetShare - takenBack)) : t.artistNetShare
+      if (takenBack && amount === 0) status = 'Reversed'
+    }
+
+    return {
+      transactionId: t.transactionId,
+      type: TRANSACTION_LABELS[t.type] || 'Booking Payment',
+      customerArtist: `${(t.user as any)?.name || 'Client'} / ${(t.artist as any)?.name || 'Professional'}`,
+      amount,
+      currency: t.currency || 'AUD',
+      date: moment(t.createdAt).format('MMM D, YYYY'),
+      status,
+    }
+  })
 
   return {
     metrics: {

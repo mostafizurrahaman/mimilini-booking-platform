@@ -1,4 +1,4 @@
-import { isBookingPaidInFull } from './booking.utils'
+import { isBookingPaidInFull, round2 } from './booking.utils'
 import PDFDocument from 'pdfkit'
 import { uploadBufferToS3 } from 'packages/media-hub/src'
 import { Booking, ArtistProfile } from '@repo/db'
@@ -113,6 +113,7 @@ export interface IReceiptPdfData {
   artistAbn?: string | null
   serviceName: string
   totalBookingPrice: number
+  platformCreditApplied?: number
   priorDepositPaid: number
   amountChargedToday: number
   remainingBalance: number
@@ -558,13 +559,21 @@ export const generateAndUploadBalanceReceiptPdf = async (
     doc.text(`• Gateway Transaction ID: ${data.transactionRef}`, 48, y)
 
     y += 24
-    doc.rect(40, y, 515, 80).fill('#F8FAFC').stroke('#E2E8F0')
+    const credit = data.platformCreditApplied || 0
+    const creditRow = credit > 0 ? 16 : 0
+    doc.rect(40, y, 515, 80 + creditRow).fill('#F8FAFC').stroke('#E2E8F0')
     doc.font('Helvetica').fontSize(7.5).fillColor('#334155')
     doc.text('Total Booking Value:', 55, y + 10)
     doc.text(`$${fmt(data.totalBookingPrice)} AUD`, 460, y + 10, { width: 85, align: 'right' })
 
     doc.text('Less: Prior Deposit Paid (20%):', 55, y + 26)
     doc.text(`-$${fmt(data.priorDepositPaid)} AUD`, 460, y + 26, { width: 85, align: 'right' })
+
+    if (credit > 0) {
+      doc.text('Less: Stunner Alert Platform Credit (Wallet Applied):', 55, y + 42)
+      doc.text(`-$${fmt(credit)} AUD`, 460, y + 42, { width: 85, align: 'right' })
+      y += creditRow
+    }
 
     doc.font('Helvetica-Bold').fillColor('#065F46')
     doc.text('Amount Charged Today (80% Balance):', 55, y + 42)
@@ -755,6 +764,10 @@ export const generateAndSaveBookingCustomPdf = async (bookingId: string) => {
       })
     }
 
+    // Closed bookings owe nothing; their returned money was still paid on this invoice
+    const isClosed = booking.status === 'cancelled' || booking.status === 'declined'
+    const wasPaid = (status?: string) => status === 'captured' || (isClosed && status === 'refunded')
+
     const paymentsApplied: Array<{ label: string; amount: number }> = []
     if (booking.platformCreditApplied > 0) {
       paymentsApplied.push({
@@ -762,13 +775,13 @@ export const generateAndSaveBookingCustomPdf = async (bookingId: string) => {
         amount: booking.platformCreditApplied,
       })
     }
-    if (booking.initialPayment?.amount > 0 && booking.initialPayment?.status === 'captured') {
+    if (booking.initialPayment?.amount > 0 && wasPaid(booking.initialPayment?.status)) {
       paymentsApplied.push({
         label: 'Initial 20% Deposit Paid (Card)',
         amount: booking.initialPayment.amount,
       })
     }
-    if (booking.balancePayment?.status === 'captured' && booking.balancePayment?.amount > 0) {
+    if (wasPaid(booking.balancePayment?.status) && booking.balancePayment?.amount > 0) {
       paymentsApplied.push({
         label: 'Final 80% Balance Paid (Card)',
         amount: booking.balancePayment.amount,
@@ -779,13 +792,22 @@ export const generateAndSaveBookingCustomPdf = async (bookingId: string) => {
     const isDepositPaid = booking.initialPayment?.status === 'captured'
 
     let statusText = 'UNPAID / PENDING CONFIRMATION'
-    if (isPaidInFull) {
+    if (isClosed) {
+      statusText = 'CANCELLED'
+    } else if (isPaidInFull) {
       statusText = 'PAID IN FULL'
     } else if (isDepositPaid) {
       statusText = 'PARTIALLY PAID - DEPOSIT RECEIVED'
     }
 
-    const balanceDue = isPaidInFull ? 0 : booking.balancePayment?.amount || booking.totalBookingPrice
+    // totalBookingPrice is what is left to pay by card after wallet credit
+    const capturedByCard = [booking.initialPayment, booking.balancePayment].reduce(
+      (sum, stage) => sum + (stage?.status === 'captured' ? stage.amount || 0 : 0),
+      0
+    )
+    const balanceDue = isPaidInFull
+      ? 0
+      : round2(Math.max(0, (booking.totalBookingPrice || 0) - capturedByCard))
     const currentPaid = paymentsApplied.reduce((acc, p) => acc + p.amount, 0)
     const dueSchedule = {
       currentPaid,
@@ -822,11 +844,12 @@ export const generateAndSaveBookingCustomPdf = async (bookingId: string) => {
         subtotal: booking.grossAmount || booking.servicePrice,
         discount: booking.discountAmount || 0,
         gstAmount: booking.gstAmount || 0,
-        totalAmount: booking.totalBookingPrice,
+        // Credit is a way of paying (listed below), not a reduction of the price
+        totalAmount: round2((booking.totalBookingPrice || 0) + (booking.platformCreditApplied || 0)),
       },
       paymentBreakdown: paymentsApplied,
       dueSchedule,
-      balanceDue,
+      ...(isClosed ? {} : { balanceDue }),
     })
 
     if (customPdfUrl) {
@@ -875,8 +898,11 @@ export const generateAndSaveBalanceReceiptPdf = async (bookingId: string) => {
         artistProfile?.businessName || (booking.artist as any)?.name || 'Independent Professional',
       artistAbn: artistProfile?.abn || (booking.artist as any)?.abn || null,
       serviceName,
-      totalBookingPrice: booking.totalBookingPrice,
-      priorDepositPaid: (booking.initialPayment?.amount || 0) + (booking.platformCreditApplied || 0),
+      totalBookingPrice: round2(
+        (booking.totalBookingPrice || 0) + (booking.platformCreditApplied || 0)
+      ),
+      platformCreditApplied: booking.platformCreditApplied || 0,
+      priorDepositPaid: booking.initialPayment?.amount || 0,
       amountChargedToday: booking.balancePayment?.amount || 0,
       remainingBalance: 0,
       paymentMethodText: 'Credit Card / Online Tender (Stripe)',
@@ -908,9 +934,26 @@ export const generateAndSaveCreditNotePdf = async (bookingId: string, reason?: s
 
     if (!booking) return null
 
+    // Charged includes money since marked refunded: it was never "uncaptured"
+    const wasCharged = (stage: any) => stage?.status === 'captured' || stage?.status === 'refunded'
+    const isBalanceCharged = wasCharged(booking.balancePayment)
+    // A late cancel of a fully paid booking splits the balance and keeps the applied credit
+    const isLateSplit = Boolean(booking.depositForfeited) && isBalanceCharged
+    const creditRestored = isLateSplit ? 0 : booking.platformCreditApplied || 0
+    const walletRefund = round2((booking.platformCreditIssued || 0) + creditRestored)
+    const stageRefunded = [booking.initialPayment, booking.balancePayment].some(
+      (stage) => stage?.status === 'refunded' && (stage.amount || 0) > 0
+    )
+    // No credit note when nothing goes back: verified no-show, unpaid or forfeited booking
+    if (
+      booking.status === 'no_show' ||
+      !wasCharged(booking.initialPayment) ||
+      (walletRefund <= 0 && !stageRefunded)
+    ) {
+      return null
+    }
+
     const creditNoteNumber = booking.creditNoteId || `CN-${booking.bookingNumber}`
-    const isBalancePaid = booking.balancePayment?.status === 'captured'
-    const isInitialPaid = booking.initialPayment?.status === 'captured'
 
     const creditNoteUrl = await generateAndUploadCreditNotePdf({
       creditNoteNumber,
@@ -937,9 +980,9 @@ export const generateAndSaveCreditNotePdf = async (bookingId: string, reason?: s
           : []),
       ],
       totalAdjustment: booking.totalBookingPrice,
-      walletRefundAmount: booking.platformCreditIssued || 0,
+      walletRefundAmount: walletRefund,
       cardRefundAmount: 0,
-      voidedAmount: isBalancePaid ? 0 : booking.balancePayment?.amount || 0,
+      voidedAmount: isBalanceCharged ? 0 : booking.balancePayment?.amount || 0,
     })
 
     if (creditNoteUrl) {

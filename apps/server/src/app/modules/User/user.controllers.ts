@@ -19,7 +19,7 @@ const getAllUsers = catchAsync(async (req, res) => {
 
 // ?? Get Overview:
 const getOverview = catchAsync(async (req, res) => {
-  const result = await userServices.getUserOverview(req.body)
+  const result = await userServices.getUserOverview(req.query)
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,

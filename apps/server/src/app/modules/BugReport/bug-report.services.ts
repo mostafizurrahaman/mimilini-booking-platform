@@ -1,3 +1,4 @@
+import { escapeRegex } from '@app/libs/escape-regex'
 import { Types, isValidObjectId } from 'mongoose'
 import httpStatus from 'http-status'
 import { AppError } from '@repo/shared'
@@ -125,7 +126,7 @@ const getAdminBugReports = async (query: {
   }
 
   if (query.searchTerm && query.searchTerm.trim()) {
-    const term = query.searchTerm.trim()
+    const term = escapeRegex(query.searchTerm.trim())
     const matchingUsers = await User.find({
       $or: [
         { name: { $regex: term, $options: 'i' } },

@@ -139,7 +139,7 @@ export const ensureSheetHeaders = async (
       await sheets.spreadsheets.values.update({
         spreadsheetId,
         range: `'${sheetName}'!A1:D1`,
-        valueInputOption: 'USER_ENTERED',
+        valueInputOption: 'RAW',
         requestBody: {
           values: [EXPECTED_HEADERS],
         },
@@ -227,7 +227,8 @@ export const appendWaitlistToSheet = async (data: {
     await sheets.spreadsheets.values.append({
       spreadsheetId,
       range: `'${sheetName}'!A:D`,
-      valueInputOption: 'USER_ENTERED',
+      // RAW: anyone can fill in the form, so nothing typed there may run as a formula
+      valueInputOption: 'RAW',
       insertDataOption: 'INSERT_ROWS',
       requestBody: {
         values: [[normalizedEmail, role, address, submittedAt]],

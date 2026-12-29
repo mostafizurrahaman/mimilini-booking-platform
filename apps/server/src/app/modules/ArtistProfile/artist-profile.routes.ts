@@ -4,12 +4,14 @@ import { artistProfileControllers } from './artist-profile.controllers'
 import { artistProfileValidations } from './artist-profile.validations'
 import { multerFactory } from 'packages/media-hub/src'
 import { auth } from '@app/middlewares/auth'
+import { optionalAuth } from './artist-profile.optional-auth'
 import { AuthRoles } from 'packages/db/src'
 
 const router: Router = express.Router()
 
 router.post(
   '/',
+  auth(AuthRoles.ARTIST),
   multerFactory({
     category: 'image',
     maxSizeInMB: 10,
@@ -31,7 +33,6 @@ router.post(
       maxCount: 1,
     },
   ]),
-  auth(AuthRoles.ARTIST),
   validateRequest(artistProfileValidations.createArtistProfileSchema),
   artistProfileControllers.createArtistProfile
 )
@@ -66,6 +67,7 @@ router.patch(
 // ?? Resubmit Documents:
 router.patch(
   '/resubmit',
+  auth(AuthRoles.ARTIST),
   multerFactory({
     category: 'image',
     maxSizeInMB: 10,
@@ -83,7 +85,6 @@ router.patch(
       maxCount: 1,
     },
   ]),
-  auth(AuthRoles.ARTIST),
   artistProfileControllers.resubmitDocuments
 )
 
@@ -97,11 +98,11 @@ router.get(
 // ?? Add Portfolio image:
 router.patch(
   '/add-portfolio',
+  auth(AuthRoles.ARTIST),
   multerFactory({
     category: 'image',
     maxSizeInMB: 10,
   }).array('portfolioImages', 10),
-  auth(AuthRoles.ARTIST),
   artistProfileControllers.addNewPortfolioImage
 )
 
@@ -177,6 +178,7 @@ router.post(
 // ?? Get Single Artist Profile View (Screen 15.png):
 router.get(
   '/:artistId',
+  optionalAuth, // public page; a signed-in customer also gets isFavorite
   validateRequest(artistProfileValidations.getArtistDetailsSchema),
   artistProfileControllers.getArtistDetails
 )

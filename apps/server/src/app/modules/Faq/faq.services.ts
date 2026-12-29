@@ -1,3 +1,4 @@
+import { escapeRegex } from '@app/libs/escape-regex'
 import { Faq, faqSearchableFields, faqSortableFields } from '@repo/db'
 import httpStatus from 'http-status'
 import { AppError } from '@repo/shared'
@@ -87,7 +88,7 @@ const getAllFaq = async (query: TGetAllFaqQueryParamsType) => {
     pipeline.push({
       $match: {
         $or: faqSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })

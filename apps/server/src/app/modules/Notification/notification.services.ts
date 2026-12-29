@@ -23,6 +23,7 @@ import type {
 import { sendFcmPushNotification } from '@app/libs/firebase'
 import { getIO } from '../Chat/chat.socket'
 import { logger } from '@app/libs/logger'
+import { escapeRegex } from '@app/libs/escape-regex'
 
 const calculateTimeAgo = (date: Date): string => {
   const seconds = Math.floor((new Date().getTime() - new Date(date).getTime()) / 1000)
@@ -304,7 +305,7 @@ const getMyNotifications = async (
   }
 
   if (query.searchTerm && query.searchTerm.trim()) {
-    const term = query.searchTerm.trim()
+    const term = escapeRegex(query.searchTerm.trim())
     filterCond.$or = [
       { title: { $regex: term, $options: 'i' } },
       { message: { $regex: term, $options: 'i' } },
@@ -550,7 +551,16 @@ const adminBroadcastNotification = async (
 
   // Push notifications if requested
   if (payload.sendPush !== false) {
-    const recipientIds = users.map((u) => u._id)
+    // Same preference as sendNotification: push off means no push
+    const optedOut = await NotificationSettings.find({
+      user: { $in: users.map((u) => u._id) },
+      pushEnabled: false,
+    })
+      .select('user')
+      .lean()
+    const optedOutIds = new Set(optedOut.map((s) => String(s.user)))
+
+    const recipientIds = users.map((u) => u._id).filter((id) => !optedOutIds.has(String(id)))
     const tokenDocs = await FcmToken.find({ user: { $in: recipientIds } }).select('token')
     const tokens = tokenDocs.map((t) => t.token)
 
@@ -604,7 +614,7 @@ const getAllNotificationsAdmin = async (query: {
   }
 
   if (query.searchTerm && query.searchTerm.trim()) {
-    const term = query.searchTerm.trim()
+    const term = escapeRegex(query.searchTerm.trim())
     filterCond.$or = [
       { title: { $regex: term, $options: 'i' } },
       { message: { $regex: term, $options: 'i' } },

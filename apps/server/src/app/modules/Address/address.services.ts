@@ -1,3 +1,4 @@
+import { escapeRegex } from '@app/libs/escape-regex'
 import {
   Address,
   addressSearchableFields,
@@ -232,7 +233,7 @@ const getMyAddresses = async (user: IUser, query: TGetAllAddressQueryParamsType)
     pipeline.push({
       $match: {
         $or: addressSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })

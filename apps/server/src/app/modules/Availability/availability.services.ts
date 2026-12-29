@@ -1,3 +1,4 @@
+import { escapeRegex } from '@app/libs/escape-regex'
 import { withArtistLock } from '@app/libs/artist-lock'
 import {
   AuthRoles,
@@ -348,8 +349,6 @@ const updateAvailabilityUnlocked = async (user: IUser, payload: TUpdateAvailabil
 
 const getAllAvailability = async (query: TGetAllAvailabilityQueryParamsType) => {
   const {
-    page = 1,
-    limit = 10,
     searchTerm,
     sortOrder = 'desc',
     sortBy = 'createdAt',
@@ -357,6 +356,9 @@ const getAllAvailability = async (query: TGetAllAvailabilityQueryParamsType) => 
     toDate,
   } = query
 
+  // The query arrives as strings, and $limit only takes a number
+  const page = Math.max(1, Math.floor(Number(query.page)) || 1)
+  const limit = Math.max(1, Math.min(100, Math.floor(Number(query.limit)) || 10))
   const skip = (page - 1) * limit
   const pipeline: PipelineStage[] = []
 
@@ -372,7 +374,7 @@ const getAllAvailability = async (query: TGetAllAvailabilityQueryParamsType) => 
     pipeline.push({
       $match: {
         $or: availabilitySearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })

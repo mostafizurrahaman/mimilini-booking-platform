@@ -2,6 +2,7 @@ import { catchAsync, sendResponse } from '@repo/shared'
 import httpStatus from 'http-status'
 import { getUserFromRequest } from '@app/libs'
 import { quoteServices } from './quote.services'
+import { forViewer } from '../Booking/booking.utils'
 
 const checkSlot = catchAsync(async (req, res) => {
   const q = req.query as Record<string, string>
@@ -29,7 +30,7 @@ const previewQuote = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Quote preview calculated successfully',
-    data: result,
+    data: forViewer(result, user),
   })
 })
 
@@ -40,7 +41,7 @@ const createQuote = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.CREATED,
     message: 'Quote request sent. The professional will reply with a price.',
-    data: result,
+    data: forViewer(result, user),
   })
 })
 
@@ -51,7 +52,7 @@ const listQuotes = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Quotes retrieved successfully',
-    data: result.data,
+    data: forViewer(result.data, user),
     meta: result.meta,
   })
 })
@@ -63,7 +64,7 @@ const getQuote = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Quote retrieved successfully',
-    data: result,
+    data: forViewer(result, user),
   })
 })
 
@@ -74,7 +75,7 @@ const sendQuote = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Quote sent to the customer',
-    data: result,
+    data: forViewer(result, user),
   })
 })
 
@@ -86,7 +87,7 @@ const acceptQuote = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Quote accepted. Your booking is confirmed and the payment was taken.',
-    data: result,
+    data: forViewer(result, user),
   })
 })
 
@@ -97,7 +98,7 @@ const closeQuote = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Quote closed. The time slot is free again.',
-    data: result,
+    data: forViewer(result, user),
   })
 })
 

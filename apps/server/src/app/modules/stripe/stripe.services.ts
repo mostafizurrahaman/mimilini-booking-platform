@@ -1,3 +1,4 @@
+import { releaseBookingPromo } from '@app/modules/PromoCode/promo-code.booking'
 import { bookingStart } from '@app/libs/timezone'
 import { logger } from '@app/libs/logger'
 import {
@@ -15,8 +16,6 @@ import {
   Penalty,
   PENALTY_STATUS,
   PlatformSettings,
-  PromoCode,
-  PromoCodeUsage,
   type TAccountStatus,
   User,
   WalletLedger,
@@ -118,10 +117,38 @@ const handlePaymentIntentSucceeded = async (paymentIntent: Stripe.PaymentIntent)
 
   // Quote accept writes the booking itself; a webhook arriving first must not confirm it half-filled
   if (booking.source === 'quote' && metadata.source === 'quote') return
-  // Never revive a cancelled quote booking
-  if (booking.source === 'quote' && booking.status === BOOKING_STATUS.CANCELLED) return
+  // Never revive a cancelled quote booking. Its deposit and balance are still looked
+  // at below, because money the cancellation never counted has to go back
+  if (
+    booking.source === 'quote' &&
+    booking.status === BOOKING_STATUS.CANCELLED &&
+    txnType !== PAYMENT_TRANSACTION_TYPE.INITIAL_20 &&
+    txnType !== PAYMENT_TRANSACTION_TYPE.BALANCE_80
+  ) {
+    return
+  }
 
   if (txnType === PAYMENT_TRANSACTION_TYPE.INITIAL_20) {
+    if (
+      booking.status === BOOKING_STATUS.CANCELLED ||
+      booking.status === BOOKING_STATUS.DECLINED
+    ) {
+      // CAPTURED or REFUNDED means the cancellation already accounted for this money
+      if (
+        booking.initialPayment.status !== PAYMENT_STAGE_STATUS.CAPTURED &&
+        booking.initialPayment.status !== PAYMENT_STAGE_STATUS.REFUNDED
+      ) {
+        await stripe.refunds.create(
+          { payment_intent: paymentIntent.id },
+          { idempotencyKey: `closed-deposit-${paymentIntent.id}` }
+        )
+        logger.error(
+          `[Stripe Webhook] Refunded deposit ${paymentIntent.id} paid for closed booking ${bookingNumber}`
+        )
+      }
+      return
+    }
+
     if (booking.initialPayment.status !== PAYMENT_STAGE_STATUS.CAPTURED) {
       booking.initialPayment.status = PAYMENT_STAGE_STATUS.CAPTURED
       booking.initialPayment.paidAt = new Date()
@@ -377,6 +404,75 @@ const handleInvoicePaymentSucceeded = async (invoice: Stripe.Invoice) => {
   )
 }
 
+const CLOSED_BOOKING: string[] = [
+  BOOKING_STATUS.CANCELLED,
+  BOOKING_STATUS.DECLINED,
+  BOOKING_STATUS.COMPLETED,
+  BOOKING_STATUS.NO_SHOW,
+]
+const SETTLED_STAGE: string[] = [PAYMENT_STAGE_STATUS.CAPTURED, PAYMENT_STAGE_STATUS.REFUNDED]
+// A late failure must never overwrite the record of money that did move
+const UNSETTLED_TXN = { $nin: [PAYMENT_STATUS.SUCCEEDED, PAYMENT_STATUS.REFUNDED] }
+
+/**
+ * Cancels a quick booking whose deposit never went through, giving back wallet credit and the
+ * promo use once. Every other state belongs to the app: accept and confirm keep a 1-hour retry
+ * window and the expiry job closes them. Returns false when the booking was left alone.
+ */
+const cancelUnpaidQuickBooking = async (
+  booking: any,
+  paymentIntentId: string,
+  creditReason: string
+) => {
+  const current = booking.initialPayment.stripePaymentIntentId
+  if (
+    booking.status !== BOOKING_STATUS.REQUESTED ||
+    !booking.isQuickBooking ||
+    SETTLED_STAGE.includes(booking.initialPayment.status) ||
+    // An older attempt: the booking has moved on to another PaymentIntent
+    (current && current !== paymentIntentId)
+  ) {
+    return false
+  }
+
+  // Saved only while still unpaid in the database, so two events arriving together
+  // cannot both return the credit
+  booking.$where = {
+    status: BOOKING_STATUS.REQUESTED,
+    'initialPayment.status': booking.initialPayment.status,
+  }
+  booking.status = BOOKING_STATUS.CANCELLED
+  booking.initialPayment.status = PAYMENT_STAGE_STATUS.FAILED
+  booking.cancelledByRole = 'system'
+  booking.cancelledAt = new Date()
+  booking.cancellationReason = 'Deposit payment did not go through'
+  try {
+    await booking.save()
+  } catch (err: any) {
+    if (err?.name === 'DocumentNotFoundError') return false
+    throw err
+  }
+
+  if (booking.platformCreditApplied > 0) {
+    const restored = await WalletLedger.findOne({
+      booking: booking._id,
+      source: WALLET_SOURCE.BOOKING_ROLLBACK,
+    })
+    if (!restored) {
+      await walletServices.rollbackDebit(
+        booking.customer,
+        booking.platformCreditApplied,
+        booking._id,
+        creditReason
+      )
+    }
+  }
+
+  // No deposit was taken, so the code's usage count never included this booking
+  await releaseBookingPromo(booking, false)
+  return true
+}
+
 // PaymentIntent Failed Event
 const handlePaymentIntentFailed = async (paymentIntent: Stripe.PaymentIntent) => {
   const metadata = paymentIntent.metadata || {}
@@ -392,40 +488,17 @@ const handlePaymentIntentFailed = async (paymentIntent: Stripe.PaymentIntent) =>
   if (booking.source === 'quote' && metadata.source === 'quote') return
 
   if (txnType === PAYMENT_TRANSACTION_TYPE.INITIAL_20) {
-    // A later attempt may already have succeeded
-    if (booking.initialPayment.status === PAYMENT_STAGE_STATUS.CAPTURED) return
-
-    // Accept and confirm handle their own decline: the client keeps the 1-hour retry window,
-    // and the expiry job cancels and restores credit after it
-    const appOwnsRetry =
-      booking.status === BOOKING_STATUS.ACCEPTED ||
-      booking.status === BOOKING_STATUS.RESCHEDULED ||
-      (booking.status === BOOKING_STATUS.REQUESTED && !booking.isQuickBooking)
-    if (appOwnsRetry) return
-
-    // Rollback wallet credit if used
-    if (booking.platformCreditApplied > 0) {
-      await walletServices.rollbackDebit(
-        booking.customer,
-        booking.platformCreditApplied,
-        (booking as any)._id,
-        'Initial deposit payment failed - credit reversed'
-      )
-    }
-
-    // Release promo code if applied
-    if (booking.promoCode) {
-      await PromoCode.findByIdAndUpdate(booking.promoCode, { $inc: { usageCount: -1 } })
-      await PromoCodeUsage.deleteOne({ promoCode: booking.promoCode, user: booking.customer })
-      logger.info(`[Stripe Webhook] Released promo code for failed booking ${bookingNumber}`)
-    }
-
-    booking.initialPayment.status = PAYMENT_STAGE_STATUS.FAILED
-    booking.status = BOOKING_STATUS.CANCELLED
-    await booking.save()
+    // Already paid, closed, or still the app's to retry: nothing to undo
+    const cancelled = await cancelUnpaidQuickBooking(
+      booking,
+      paymentIntent.id,
+      'Initial deposit payment failed - credit reversed'
+    )
+    if (!cancelled) return
 
     await PaymentTransaction.findOneAndUpdate(
       {
+        status: UNSETTLED_TXN,
         $or: [
           { stripePaymentIntentId: paymentIntent.id },
           { booking: (booking as any)._id, type: PAYMENT_TRANSACTION_TYPE.INITIAL_20 },
@@ -441,7 +514,8 @@ const handlePaymentIntentFailed = async (paymentIntent: Stripe.PaymentIntent) =>
     )
     logger.warn(`[Stripe Webhook] Initial 20% payment failed for booking ${bookingNumber}`)
   } else if (txnType === PAYMENT_TRANSACTION_TYPE.BALANCE_80) {
-    if (booking.balancePayment.status === PAYMENT_STAGE_STATUS.CAPTURED) return
+    if (SETTLED_STAGE.includes(booking.balancePayment.status)) return
+    if (CLOSED_BOOKING.includes(booking.status)) return
 
     // Whoever started the charge sets the status: paying early and failing must change nothing
     if (
@@ -454,6 +528,7 @@ const handlePaymentIntentFailed = async (paymentIntent: Stripe.PaymentIntent) =>
 
     await PaymentTransaction.findOneAndUpdate(
       {
+        status: UNSETTLED_TXN,
         $or: [
           { stripePaymentIntentId: paymentIntent.id },
           { booking: (booking as any)._id, type: PAYMENT_TRANSACTION_TYPE.BALANCE_80 },
@@ -487,27 +562,22 @@ const handlePaymentIntentCanceled = async (paymentIntent: Stripe.PaymentIntent) 
   const bookingNumber = metadata.bookingNumber
   if (!bookingNumber) return
 
-  const booking = await Booking.findOne({ bookingNumber })
-  if (booking) {
-    if (booking.platformCreditApplied > 0) {
-      await walletServices.rollbackDebit(
-        booking.customer,
-        booking.platformCreditApplied,
-        (booking as any)._id,
-        'Booking PaymentIntent canceled - platform credit reversed'
-      )
-    }
-    if (booking.promoCode) {
-      await PromoCode.findByIdAndUpdate(booking.promoCode, { $inc: { usageCount: -1 } })
-      await PromoCodeUsage.deleteOne({ promoCode: booking.promoCode, user: booking.customer })
-      logger.info(`[Stripe Webhook] Released promo code for canceled booking ${bookingNumber}`)
-    }
-    booking.status = BOOKING_STATUS.CANCELLED
-    await booking.save()
+  // Only an abandoned deposit can end a booking; a canceled balance attempt leaves it open
+  const booking =
+    metadata.type === PAYMENT_TRANSACTION_TYPE.INITIAL_20
+      ? await Booking.findOne({ bookingNumber })
+      : null
+  // Cancelling the attempt on quote accept leaves the quote open for another card
+  if (booking && !(booking.source === 'quote' && metadata.source === 'quote')) {
+    await cancelUnpaidQuickBooking(
+      booking,
+      paymentIntent.id,
+      'Booking PaymentIntent canceled - platform credit reversed'
+    )
   }
 
   await PaymentTransaction.findOneAndUpdate(
-    { stripePaymentIntentId: paymentIntent.id },
+    { stripePaymentIntentId: paymentIntent.id, status: UNSETTLED_TXN },
     { $set: { status: PAYMENT_STATUS.FAILED, failureReason: 'PaymentIntent canceled' } }
   )
 }
@@ -555,6 +625,9 @@ const handleChargeRefunded = async (charge: Stripe.Charge) => {
     return
   }
 
+  // Read before the stages are marked refunded: only a taken deposit used up the promo code
+  const depositWasTaken = booking.initialPayment.status === PAYMENT_STAGE_STATUS.CAPTURED
+
   // 3. Mark stage payment status as REFUNDED
   if (paymentIntentId && booking.initialPayment.stripePaymentIntentId === paymentIntentId) {
     booking.initialPayment.status = PAYMENT_STAGE_STATUS.REFUNDED
@@ -586,12 +659,8 @@ const handleChargeRefunded = async (charge: Stripe.Charge) => {
   // 4. Release promo code if not already released and booking wasn't already cancelled
   const customerId = (booking.customer as any)?._id || booking.customer
 
-  if (booking.promoCode && !isAlreadyCancelled) {
-    await PromoCode.findByIdAndUpdate(booking.promoCode, { $inc: { usageCount: -1 } })
-    await PromoCodeUsage.deleteOne({ promoCode: booking.promoCode, user: customerId })
-    logger.info(
-      `[Stripe Webhook] Released promo code for refunded booking ${booking.bookingNumber}`
-    )
+  if (!isAlreadyCancelled) {
+    await releaseBookingPromo(booking, depositWasTaken)
   }
 
   // 5. Handle Wallet Credit properly at cancellation time:
@@ -737,6 +806,29 @@ const handleCheckoutSessionCompleted = async (session: Stripe.Checkout.Session) 
             : session.payment_intent.id
       }
       await penalty.save()
+
+      // A quote advance repaid this way is no longer money the professional holds
+      if ((penalty.advanceRecoveryAmount || 0) > 0) {
+        const reversalId = `TXN-${penalty.bookingNumber}-ADVANCE-REVERSAL`
+        await PaymentTransaction.findOneAndUpdate(
+          { transactionId: reversalId },
+          {
+            $set: {
+              transactionId: reversalId,
+              booking: penalty.booking,
+              user: penalty.customer,
+              artist: penalty.artist,
+              type: PAYMENT_TRANSACTION_TYPE.STRIPE_TRANSFER,
+              gateway: PAYMENT_GATEWAY.STRIPE_CONNECT,
+              status: PAYMENT_STATUS.REFUNDED,
+              currency: 'AUD',
+              amount: penalty.advanceRecoveryAmount,
+              artistNetShare: 0,
+            },
+          },
+          { upsert: true }
+        )
+      }
       logger.info(
         `[Stripe Webhook] Penalty ${penaltyId} paid via Stripe Checkout by artist ${artistId}`
       )

@@ -22,6 +22,7 @@ export interface ProfessionalSummaryInvoiceEmailProps {
   platformFee: number
   platformFeeGst: number
   stripeFee: number
+  promoDiscount?: number
   netPayout: number
   invoiceUrl?: string | null
   companyName?: string
@@ -41,6 +42,7 @@ export const ProfessionalSummaryInvoiceEmail: React.FC<
   platformFee,
   platformFeeGst,
   stripeFee,
+  promoDiscount = 0,
   netPayout,
   invoiceUrl,
   companyName = 'Stunner Alert',
@@ -98,6 +100,11 @@ export const ProfessionalSummaryInvoiceEmail: React.FC<
             <Text style={rowStyle}>
               <strong>Stripe Processing Fee:</strong> -${stripeFee.toFixed(2)} AUD
             </Text>
+            {promoDiscount > 0 && (
+              <Text style={rowStyle}>
+                <strong>Your Promo Code Discount:</strong> -${promoDiscount.toFixed(2)} AUD
+              </Text>
+            )}
             <Hr style={{ borderColor: '#e5e7eb', margin: '10px 0' }} />
             <Text style={{ ...rowStyle, fontSize: '16px', fontWeight: '700' }}>
               Net Payout: ${netPayout.toFixed(2)} AUD

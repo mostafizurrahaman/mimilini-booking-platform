@@ -741,6 +741,17 @@ export const reportArtistNoShow = async (
   }
   await booking.save()
 
+  await bookingServices.recordBookingHistory({
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    status: booking.status,
+    milestone: BOOKING_TIMELINE_MILESTONE.NO_SHOW_REPORTED,
+    title: 'Professional No-Show Reported',
+    description: 'Client reported that the professional did not arrive',
+    performedBy: user._id,
+    performedByRole: 'customer',
+  })
+
   await notify({
     recipient: idOf(booking.artist),
     title: 'No-Show Reported',
@@ -779,6 +790,38 @@ export const verifyArtistNoShow = async (
     if (!payload.isApproved) {
       booking.status = BOOKING_STATUS.CONFIRMED
       await booking.save()
+      await bookingServices.recordBookingHistory({
+        booking: booking._id,
+        bookingNumber: booking.bookingNumber,
+        status: booking.status,
+        milestone: BOOKING_TIMELINE_MILESTONE.NO_SHOW_VERIFIED,
+        title: 'No-Show Claim Rejected',
+        description: 'Admin rejected the professional no-show report',
+        performedBy: admin._id,
+        performedByRole: 'admin',
+        metadata: { reported: 'professional', isApproved: false },
+      })
+      await Promise.all(
+        [
+          {
+            recipient: idOf(booking.customer),
+            message: `Your no-show report for booking #${booking.bookingNumber} was reviewed and not upheld. Your booking remains active.`,
+          },
+          {
+            recipient: idOf(booking.artist),
+            message: `The no-show report on booking #${booking.bookingNumber} was reviewed and dismissed. Your booking remains active.`,
+          },
+        ].map((target) =>
+          notify({
+            ...target,
+            title: 'No-Show Claim Rejected',
+            type: NOTIFICATION_TYPE.GENERAL,
+            bookingId: booking._id,
+            bookingNumber: booking.bookingNumber,
+            actionUrl: `/bookings/${booking._id}`,
+          })
+        )
+      )
       return { message: 'Report rejected. The booking stays confirmed.', booking }
     }
 
