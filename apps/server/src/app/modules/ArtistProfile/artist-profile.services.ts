@@ -44,6 +44,7 @@ import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import mongoose from 'mongoose'
 import { isValidCoordinates } from '@app/libs'
 import { escapeRegex } from '@app/libs/escape-regex'
+import { withSignedDocuments } from './identity-documents'
 
 // The only fields the public artist list may return. ID documents, ABN, coordinates,
 // penalty counters and the rest of the user record must never be added here.
@@ -168,15 +169,21 @@ export const createArtistProfile = async (
 
   try {
     const uploadTasks: Promise<{ type: string; url: string }>[] = [
-      uploadSingleFileToS3(drivingLicenseFrontSideFile, AWS_FOLDER_NAMES.Licenses).then((res) => ({
+      uploadSingleFileToS3(drivingLicenseFrontSideFile, AWS_FOLDER_NAMES.Licenses, {
+        isPrivate: true,
+      }).then((res) => ({
         type: 'dlFront',
         url: res.url,
       })),
-      uploadSingleFileToS3(drivingLicenseBackSideFile, AWS_FOLDER_NAMES.Licenses).then((res) => ({
+      uploadSingleFileToS3(drivingLicenseBackSideFile, AWS_FOLDER_NAMES.Licenses, {
+        isPrivate: true,
+      }).then((res) => ({
         type: 'dlBack',
         url: res.url,
       })),
-      uploadSingleFileToS3(selfieFile, AWS_FOLDER_NAMES.Selfies).then((res) => ({
+      uploadSingleFileToS3(selfieFile, AWS_FOLDER_NAMES.Selfies, {
+        isPrivate: true,
+      }).then((res) => ({
         type: 'selfie',
         url: res.url,
       })),
@@ -267,7 +274,7 @@ export const createArtistProfile = async (
       await deleteMultipleFilesFromS3([oldProfileImage]).catch(() => {})
     }
 
-    return professionalProfile
+    return await withSignedDocuments(professionalProfile)
   } catch (error) {
     await mongoSession.abortTransaction()
 
@@ -513,7 +520,7 @@ const updateArtistProfile = async (
       })
     }
 
-    return artistProfile
+    return await withSignedDocuments(artistProfile)
   } catch (error) {
     // --------------------------------------------------
     // Rollback MongoDB transaction
@@ -730,7 +737,9 @@ const resubmitDocuments = async (user: IUser, files: IArtistProfileFile) => {
 
     if (drivingLicenseFrontSideFile) {
       uploadTasks.push(
-        uploadSingleFileToS3(drivingLicenseFrontSideFile, AWS_FOLDER_NAMES.Licenses).then((res) => {
+        uploadSingleFileToS3(drivingLicenseFrontSideFile, AWS_FOLDER_NAMES.Licenses, {
+        isPrivate: true,
+      }).then((res) => {
           newlyUploadedUrls.push(res.url)
           newLicenseFrontSideUrl = res.url
         })
@@ -739,7 +748,9 @@ const resubmitDocuments = async (user: IUser, files: IArtistProfileFile) => {
 
     if (drivingLicenseBackSideFile) {
       uploadTasks.push(
-        uploadSingleFileToS3(drivingLicenseBackSideFile, AWS_FOLDER_NAMES.Licenses).then((res) => {
+        uploadSingleFileToS3(drivingLicenseBackSideFile, AWS_FOLDER_NAMES.Licenses, {
+        isPrivate: true,
+      }).then((res) => {
           newlyUploadedUrls.push(res.url)
           newLicenseBackSideUrl = res.url
         })
@@ -748,7 +759,9 @@ const resubmitDocuments = async (user: IUser, files: IArtistProfileFile) => {
 
     if (selfieFile) {
       uploadTasks.push(
-        uploadSingleFileToS3(selfieFile, AWS_FOLDER_NAMES.Selfies).then((res) => {
+        uploadSingleFileToS3(selfieFile, AWS_FOLDER_NAMES.Selfies, {
+        isPrivate: true,
+      }).then((res) => {
           newlyUploadedUrls.push(res.url)
           newSelfieUrl = res.url
         })
@@ -818,7 +831,7 @@ const resubmitDocuments = async (user: IUser, files: IArtistProfileFile) => {
       deleteMultipleFilesFromS3(oldImagesUrls).catch((err) => console.error(err))
     }
 
-    return artistProfile
+    return await withSignedDocuments(artistProfile)
   } catch (err) {
     await mongoSession.abortTransaction()
 
@@ -849,7 +862,7 @@ const getVerificationStatus = async (user: IUser) => {
     throw new AppError(httpStatus.NOT_FOUND, 'Professional profile does not exist.')
   }
 
-  return {
+  return withSignedDocuments({
     userId: user._id,
     artistProfile: artistProfile?._id,
     status: user.status,
@@ -858,7 +871,7 @@ const getVerificationStatus = async (user: IUser) => {
     drivingLicenseBackSide: artistProfile.drivingLicenseBackSide ?? null,
     selfie: artistProfile.selfie ?? null,
     rejectionReason: user.rejectionReason,
-  }
+  })
 }
 
 // ?? Add Portfolio image
@@ -918,7 +931,7 @@ const addPortFolio = async (user: IUser, portfolioImages: TMulterFileList) => {
   // 9. Save profile
   await artistProfile.save()
 
-  return artistProfile
+  return withSignedDocuments(artistProfile)
 }
 
 // ?? Remove Portfolio images:
@@ -981,7 +994,7 @@ const removePortfolioImage = async (user: IUser, url: string) => {
 
   deleteSingleFileFromS3(currentUrlExists).catch((err) => console.log(err))
 
-  return artistProfile
+  return withSignedDocuments(artistProfile)
 }
 
 // ?? Add Single Certification (one by one):
@@ -1104,7 +1117,7 @@ const addCertification = async (
     artistProfile.certifications = [...previousFiles, newCertification]
     await artistProfile.save()
 
-    return artistProfile
+    return await withSignedDocuments(artistProfile)
   } catch (error) {
     // Prevent orphaned S3 image if saving to DB fails
     if (certificateFile && certUrl) {
@@ -1163,7 +1176,7 @@ const removeCertification = async (
     )
   }
 
-  return artistProfile
+  return withSignedDocuments(artistProfile)
 }
 
 const getAllArtistProfile = async (query: Partial<TGetAllArtistProfileQueryParamsType>) => {
@@ -1350,7 +1363,7 @@ const getAdminArtistList = async (query: Partial<TGetAllArtistProfileQueryParams
   const total = aggregated?.[0]?.meta?.[0]?.total || 0
 
   return {
-    data: aggregated?.[0]?.data || [],
+    data: await Promise.all((aggregated?.[0]?.data || []).map(withSignedDocuments)),
     meta: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 },
   }
 }
@@ -2355,7 +2368,21 @@ const getArtistDetails = async (
 
   const isWorkingDay = selectedDaySlotsResult.isWorkingDay
   const availableSlotsList = selectedDaySlotsResult.availableSlots
-  const isAvailableToday = weekDays[0]?.hasSlots ?? false
+  // The strip starts at the picked date, so today may not be in it
+  const todayInStrip = weekDays.find((day) => day.isToday)
+  let isAvailableToday = todayInStrip?.hasSlots ?? false
+  if (!todayInStrip) {
+    try {
+      const today = await availabilityServices.getArtistAvailableSlotsForDate(
+        String(userDoc._id),
+        undefined,
+        targetServiceDuration
+      )
+      isAvailableToday = (today?.availableSlotsCount || 0) > 0
+    } catch {
+      isAvailableToday = false
+    }
+  }
 
   // Badges
   const badges: string[] = []

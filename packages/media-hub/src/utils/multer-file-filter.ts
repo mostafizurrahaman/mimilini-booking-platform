@@ -1,4 +1,6 @@
 import type multer from 'multer'
+import { AppError } from '@repo/shared'
+import httpStatus from 'http-status'
 import type { FileValidationConfig } from '../types'
 import type { Request } from 'express'
 import { isFileExtensionAllowed } from './filter-by-extension'
@@ -8,7 +10,9 @@ export const multerFileFilter = (config: FileValidationConfig) => {
     try {
       const isAllowed = isFileExtensionAllowed(file.originalname, config)
       if (!isAllowed) {
-        cb(new Error(`File type not allowed: ${file.originalname}`))
+        return cb(
+          new AppError(httpStatus.BAD_REQUEST, `File type not allowed: ${file.originalname}`)
+        )
       }
 
       cb(null, true)

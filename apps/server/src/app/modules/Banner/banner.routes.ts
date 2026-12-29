@@ -11,22 +11,22 @@ const router: Router = express.Router()
 router.post(
   '/',
 
+  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   multerFactory({
     category: 'image',
     maxSizeInMB: 10,
   }).single('bannerImage'),
-  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   validateRequest(bannerValidations.createBannerSchema),
   bannerControllers.createBanner
 )
 
 router.patch(
   '/:bannerId',
+  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   multerFactory({
     category: 'image',
     maxSizeInMB: 10,
   }).single('bannerImage'),
-  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   validateRequest(bannerValidations.updateBannerSchema),
   bannerControllers.updateBanner
 )

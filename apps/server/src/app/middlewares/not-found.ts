@@ -3,7 +3,7 @@ import httpStatus from 'http-status'
 
 export const notFound = catchAsync(async (req, res) => {
   sendResponse(res, {
-    success: true,
+    success: false,
     statusCode: httpStatus.NOT_FOUND,
     message: `API route not found!`,
     data: null,

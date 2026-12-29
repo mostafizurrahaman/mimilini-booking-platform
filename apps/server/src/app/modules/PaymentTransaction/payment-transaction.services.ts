@@ -235,21 +235,6 @@ const getArtistTransactions = async (
               ],
             },
           },
-          transferred: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ['$type', PAYMENT_TRANSACTION_TYPE.STRIPE_TRANSFER] },
-                    { $eq: ['$status', PAYMENT_STATUS.SUCCEEDED] },
-                  ],
-                },
-                // What reached the professional; "amount" is the gross booking price
-                '$artistNetShare',
-                0,
-              ],
-            },
-          },
           // Quote advances taken back again
           reversed: {
             $sum: {
@@ -270,7 +255,8 @@ const getArtistTransactions = async (
   const summary = {
     totalEarnings: money((totals.paidOut || 0) - (totals.reversed || 0)),
     pendingPayout: money(totals.pendingPayout),
-    totalTransferred: money((totals.transferred || 0) - (totals.reversed || 0)),
+    // Every payout that reached the professional, as in the admin withdrawals tab
+    totalTransferred: money((totals.paidOut || 0) - (totals.reversed || 0)),
     currency: 'AUD',
   }
 

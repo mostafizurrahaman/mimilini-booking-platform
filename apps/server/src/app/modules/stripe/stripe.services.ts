@@ -117,10 +117,38 @@ const handlePaymentIntentSucceeded = async (paymentIntent: Stripe.PaymentIntent)
 
   // Quote accept writes the booking itself; a webhook arriving first must not confirm it half-filled
   if (booking.source === 'quote' && metadata.source === 'quote') return
-  // Never revive a cancelled quote booking
-  if (booking.source === 'quote' && booking.status === BOOKING_STATUS.CANCELLED) return
+  // Never revive a cancelled quote booking. Its deposit and balance are still looked
+  // at below, because money the cancellation never counted has to go back
+  if (
+    booking.source === 'quote' &&
+    booking.status === BOOKING_STATUS.CANCELLED &&
+    txnType !== PAYMENT_TRANSACTION_TYPE.INITIAL_20 &&
+    txnType !== PAYMENT_TRANSACTION_TYPE.BALANCE_80
+  ) {
+    return
+  }
 
   if (txnType === PAYMENT_TRANSACTION_TYPE.INITIAL_20) {
+    if (
+      booking.status === BOOKING_STATUS.CANCELLED ||
+      booking.status === BOOKING_STATUS.DECLINED
+    ) {
+      // CAPTURED or REFUNDED means the cancellation already accounted for this money
+      if (
+        booking.initialPayment.status !== PAYMENT_STAGE_STATUS.CAPTURED &&
+        booking.initialPayment.status !== PAYMENT_STAGE_STATUS.REFUNDED
+      ) {
+        await stripe.refunds.create(
+          { payment_intent: paymentIntent.id },
+          { idempotencyKey: `closed-deposit-${paymentIntent.id}` }
+        )
+        logger.error(
+          `[Stripe Webhook] Refunded deposit ${paymentIntent.id} paid for closed booking ${bookingNumber}`
+        )
+      }
+      return
+    }
+
     if (booking.initialPayment.status !== PAYMENT_STAGE_STATUS.CAPTURED) {
       booking.initialPayment.status = PAYMENT_STAGE_STATUS.CAPTURED
       booking.initialPayment.paidAt = new Date()
@@ -778,6 +806,29 @@ const handleCheckoutSessionCompleted = async (session: Stripe.Checkout.Session) 
             : session.payment_intent.id
       }
       await penalty.save()
+
+      // A quote advance repaid this way is no longer money the professional holds
+      if ((penalty.advanceRecoveryAmount || 0) > 0) {
+        const reversalId = `TXN-${penalty.bookingNumber}-ADVANCE-REVERSAL`
+        await PaymentTransaction.findOneAndUpdate(
+          { transactionId: reversalId },
+          {
+            $set: {
+              transactionId: reversalId,
+              booking: penalty.booking,
+              user: penalty.customer,
+              artist: penalty.artist,
+              type: PAYMENT_TRANSACTION_TYPE.STRIPE_TRANSFER,
+              gateway: PAYMENT_GATEWAY.STRIPE_CONNECT,
+              status: PAYMENT_STATUS.REFUNDED,
+              currency: 'AUD',
+              amount: penalty.advanceRecoveryAmount,
+              artistNetShare: 0,
+            },
+          },
+          { upsert: true }
+        )
+      }
       logger.info(
         `[Stripe Webhook] Penalty ${penaltyId} paid via Stripe Checkout by artist ${artistId}`
       )

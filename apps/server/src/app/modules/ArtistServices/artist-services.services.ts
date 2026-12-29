@@ -185,7 +185,14 @@ const togglePopular = async (user: IUserDoc, id: string) => {
   }
 }
 
-const getAllArtistServices = async (query: TGetAllArtistServicesQueryParamsType) => {
+const getAllArtistServices = async (
+  query: TGetAllArtistServicesQueryParamsType,
+  isAdmin = false
+) => {
+  // Searching by email or phone would confirm contact details that are not shown
+  const searchFields = artistServicesSearchableFields.filter(
+    (field) => isAdmin || !/email|phone/i.test(field)
+  )
   const { artist, category } = query
   // $match does not cast, and the query arrives as "true" / "false" strings
   const toBoolean = (value: unknown) =>
@@ -295,7 +302,7 @@ const getAllArtistServices = async (query: TGetAllArtistServicesQueryParamsType)
   if (searchTerm) {
     pipeline.push({
       $match: {
-        $or: artistServicesSearchableFields.map((field) => ({
+        $or: searchFields.map((field) => ({
           [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
@@ -327,11 +334,17 @@ const getAllArtistServices = async (query: TGetAllArtistServicesQueryParamsType)
   }
 }
 
-const getAllActiveArtistServices = (query: TGetAllActiveArtistServicesQueryParamsType) => {
-  return getAllArtistServices({
-    ...query,
-    isActive: true,
-  })
+const getAllActiveArtistServices = (
+  query: TGetAllActiveArtistServicesQueryParamsType,
+  isAdmin = false
+) => {
+  return getAllArtistServices(
+    {
+      ...query,
+      isActive: true,
+    },
+    isAdmin
+  )
 }
 
 const getMyArtistServices = (user: IUserDoc, query: TGetMyAllServicesQueryParamsType) => {

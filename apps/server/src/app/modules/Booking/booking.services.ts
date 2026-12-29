@@ -62,6 +62,7 @@ import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import { isValidCoordinates } from '@app/libs'
 import {
   calculateBookingBreakdown,
+  cancelledArtistPayout,
   calculateLateCancelSplit,
   calculateArtistCancellationPenalty,
   calculateDistanceKm,
@@ -1568,6 +1569,7 @@ const customerCancelUnlocked = async (
     }
 
     await booking.save()
+    await issueCancelledPayoutAdjustment(booking)
 
     let message = 'Booking cancelled successfully. No payment was charged.'
     if (isBalancePaid && totalPaid > 0) {
@@ -1757,6 +1759,7 @@ const customerCancelUnlocked = async (
   booking.cancelledAt = new Date()
   booking.platformCreditIssued = customerCreditAmount
   await booking.save()
+  await issueCancelledPayoutAdjustment(booking)
 
   // Generate and save Credit Note PDF for late cancellation
   try {
@@ -1823,6 +1826,49 @@ const customerCancelUnlocked = async (
   return {
     message: lateMessage,
     booking,
+  }
+}
+
+/**
+ * The RCTI showed the full payout. After a cancellation the professional's document becomes an
+ * adjustment note down to what they actually get. Money movement is not touched.
+ */
+const issueCancelledPayoutAdjustment = async (booking: any) => {
+  if (!booking.artistCustomPdf && !booking.artistStripeInvoiceId) return
+  const original = booking.artistNetPayout || 0
+  const payable = cancelledArtistPayout(booking)
+  const reduction = round2(original - payable)
+  if (reduction <= 0) return
+
+  try {
+    const url = await generateAndUploadCreditNotePdf({
+      title: 'PROFESSIONAL ADJUSTMENT NOTE',
+      tableTitle: 'PAYOUT REDUCED (BOOKING CANCELLED)',
+      totalLabel: 'Total reduction:',
+      recipientLabel: 'ISSUED TO (PROFESSIONAL):',
+      fileName: `artist-adjustment-${booking.bookingNumber}.pdf`,
+      creditNoteNumber: `ADJ-${booking.bookingNumber}`,
+      originalInvoiceNumber: `RCTI-${booking.bookingNumber}`,
+      bookingNumber: booking.bookingNumber,
+      date: moment().tz('Australia/Sydney').format('DD MMM YYYY'),
+      customerName: booking.artist?.name || 'Professional',
+      customerEmail: booking.artist?.email || null,
+      reason: booking.cancellationReason || 'Booking cancelled',
+      reversedItems: [
+        {
+          description: `Net payout on RCTI $${original.toFixed(2)}, now payable to you $${payable.toFixed(2)}`,
+          amount: reduction,
+        },
+      ],
+      totalAdjustment: reduction,
+      walletRefundAmount: 0,
+      cardRefundAmount: 0,
+      voidedAmount: 0,
+    })
+    await Booking.updateOne({ _id: booking._id }, { $set: { artistCustomPdf: url } })
+    booking.artistCustomPdf = url
+  } catch (err: any) {
+    logger.warn(`[Cancellation] Professional adjustment note failed: ${err?.message}`)
   }
 }
 
@@ -2074,6 +2120,7 @@ const artistCancelUnlocked = async (
   }
   booking.platformCreditIssued = refundCreditAmount
   await booking.save()
+  await issueCancelledPayoutAdjustment(booking)
 
   // Auto-block the appointment date for the artist so the day's slots become unavailable
   if (booking.cancelledByRole === 'artist') {
@@ -2260,9 +2307,11 @@ const cancelUnlocked = async (user: IUser, bookingId: string, cancellationReason
   if (booking.source === 'quote') {
     throw new AppError(httpStatus.FORBIDDEN, 'Admin cannot cancel quote bookings')
   }
-  if (booking.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
-    await releaseBookingPromo(booking, true)
-  }
+  // An unpaid request holds a use of the code too; only a captured deposit was counted
+  await releaseBookingPromo(
+    booking,
+    booking.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED
+  )
   await voidOrCreditNoteInvoice(booking.stripeInvoiceId, booking.bookingNumber)
   if (booking.artistStripeInvoiceId) {
     await voidOrCreditNoteInvoice(booking.artistStripeInvoiceId, booking.bookingNumber)
@@ -2315,6 +2364,7 @@ const cancelUnlocked = async (user: IUser, bookingId: string, cancellationReason
   booking.cancelledAt = new Date()
   booking.platformCreditIssued = customerCreditAmount
   await booking.save()
+  await issueCancelledPayoutAdjustment(booking)
 
   await recordBookingHistory({
     booking: booking._id,
@@ -2468,7 +2518,7 @@ const getMyBookings = async (
   const reviewByBookingId = new Map(bookingReviews.map((r: any) => [String(r.booking), r]))
 
   const enrichedBookings = bookings.map((b: any) => {
-    const pdfInfo = resolveFinalDisplayedPdfUrl(b, user.role)
+    const pdfInfo = resolveFinalDisplayedPdfUrl(b, user.role, user._id)
     const cancellationNotices = resolveCancellationNoticeTexts(b, platformSettings)
     return {
       ...b,
@@ -2599,7 +2649,7 @@ const getBookingById = async (user: IUser, bookingId: string) => {
   bookingObj.review = bookingReview || null
   bookingObj.timeline = await getBookingTimelineFromHistory(booking, user)
 
-  const pdfInfo = resolveFinalDisplayedPdfUrl(bookingObj, user.role)
+  const pdfInfo = resolveFinalDisplayedPdfUrl(bookingObj, user.role, user._id)
   bookingObj.finalDisplayedPdfUrl = pdfInfo.finalDisplayedPdfUrl
   bookingObj.finalDisplayedPdfType = pdfInfo.pdfType
   bookingObj.finalDisplayedPdfLabel = pdfInfo.label
@@ -3071,24 +3121,18 @@ const issueCustomerStripeInvoice = async (booking: any) => {
           customer: stripeCustomerId,
           limit: 10,
         })
-        let matched = existingInvoices.data.find(
+        const matched = existingInvoices.data.find(
           (inv) =>
-            inv.metadata?.bookingNumber === booking.bookingNumber &&
-            inv.status !== 'void' &&
-            // A draft with no lines would finalize as a paid $0 invoice
-            !(inv.status === 'draft' && !inv.total)
+            inv.metadata?.bookingNumber === booking.bookingNumber && inv.status !== 'void'
         )
-        if (matched) {
-          if (matched.status === 'draft') {
-            try {
-              await stripe.invoices.update(matched.id, {
-                due_date: Math.floor(Date.now() / 1000) + 86400,
-              })
-              matched = await stripe.invoices.finalizeInvoice(matched.id)
-            } catch {
-              matched = await stripe.invoices.retrieve(matched.id)
-            }
-          }
+        if (matched?.status === 'draft') {
+          // A leftover draft may be missing lines: never finalize it, build a new one
+          await stripe.invoices
+            .del(matched.id as string)
+            .catch((delErr: any) =>
+              logger.warn(`[Stripe Invoice] Could not delete draft ${matched.id}: ${delErr?.message}`)
+            )
+        } else if (matched) {
           booking.stripeInvoiceId = matched.id
           booking.stripeInvoiceUrl = matched.hosted_invoice_url || null
           booking.stripeInvoicePdf = matched.invoice_pdf || null
@@ -3204,6 +3248,9 @@ const issueCustomerStripeInvoice = async (booking: any) => {
         gstTaxRateId && (booking.gstAmount || 0) > 0 ? { tax_rates: [gstTaxRateId] } : {}
 
       try {
+        if (booking.gstAmount > 0 && !gstTaxRateId) {
+          throw new Error('GST is due but the Stripe GST tax rate could not be resolved')
+        }
         await stripe.invoiceItems.create({
           customer: stripeCustomerId,
           invoice,
@@ -3257,17 +3304,15 @@ const issueCustomerStripeInvoice = async (booking: any) => {
           })
         }
       } catch (itemErr: any) {
-        logger.error(
-          `[Stripe Invoice] Line item creation failed, using single-line fallback: ${itemErr?.message}`
-        )
-        await stripe.invoiceItems.create({
-          customer: stripeCustomerId,
-          invoice,
-          amount: Math.round(booking.totalBookingPrice * 100),
-          currency: 'aud',
-          description: `Booking #${booking.bookingNumber} - ${serviceNames}`,
-          metadata: { bookingNumber: booking.bookingNumber, bookingGroupId },
-        })
+        // An incomplete tax invoice must not be issued: drop the draft, the next view retries
+        await stripe.invoices
+          .del(invoice as string)
+          .catch((delErr: any) =>
+            logger.warn(`[Stripe Invoice] Could not delete draft ${invoice}: ${delErr?.message}`)
+          )
+        // Take back the credit set up for this invoice
+        await syncCustomerCreditBalance(stripeCustomerId, 0, booking.bookingNumber, bookingGroupId)
+        throw new Error(`Invoice could not be completed: ${itemErr?.message}`)
       }
 
       // Verify customer credit balance right before finalization so Applied balance is exact
@@ -3793,8 +3838,11 @@ const getBookingReceipt = async (user: IUser, bookingId: string) => {
         artistName: (artistProfile as any)?.businessName || (booking.artist as any)?.name || 'Professional Artist',
         artistAbn: (artistProfile as any)?.abn || null,
         serviceName,
-        totalBookingPrice: booking.totalBookingPrice,
-        priorDepositPaid: (booking.initialPayment?.amount || 0) + (booking.platformCreditApplied || 0),
+        totalBookingPrice: round2(
+          (booking.totalBookingPrice || 0) + (booking.platformCreditApplied || 0)
+        ),
+        platformCreditApplied: booking.platformCreditApplied || 0,
+        priorDepositPaid: booking.initialPayment?.amount || 0,
         amountChargedToday: booking.balancePayment?.amount || 0,
         remainingBalance: 0,
         paymentMethodText: 'Credit Card / Online Tender (Stripe)',
@@ -3903,7 +3951,11 @@ const getBookingInvoice = async (user: IUser, bookingId: string) => {
   ;(booking as any).artistProfile = artistProfile
 
   const platformSettings = await PlatformSettings.getSettings()
-  return generateBookingTaxInvoice(booking, platformSettings?.gstPercentage ?? 10)
+  return generateBookingTaxInvoice(
+    booking,
+    platformSettings?.gstPercentage ?? 10,
+    isArtist || isAdmin
+  )
 }
 
 /**

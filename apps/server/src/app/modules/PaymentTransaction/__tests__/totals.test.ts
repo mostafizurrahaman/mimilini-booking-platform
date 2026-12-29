@@ -144,7 +144,7 @@ describe('professional totals', () => {
     const { summary } = await paymentTransactionServices.getArtistTransactions(ARTIST, {})
     // 766.50 + 80 + 286.50 (D, still held); not the balance row, not C's returned advance
     assert.strictEqual(summary.totalEarnings, 1133)
-    assert.strictEqual(summary.totalTransferred, 1053)
+    assert.strictEqual(summary.totalTransferred, 1133)
   })
 })
 

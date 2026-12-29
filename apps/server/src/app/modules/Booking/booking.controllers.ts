@@ -3,7 +3,7 @@ import httpStatus from 'http-status'
 import { getUserFromRequest } from '@app/libs'
 import { BOOKING_STATUS } from '@repo/db'
 import { bookingServices } from './booking.services'
-import { hideAdminNotes } from './booking.utils'
+import { forViewer } from './booking.utils'
 import { reportArtistNoShow, verifyArtistNoShow } from '../Quote/quote.cancellation'
 
 const checkoutPreview = catchAsync(async (req, res) => {
@@ -14,7 +14,7 @@ const checkoutPreview = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Checkout financial breakdown preview calculated successfully!',
-    data: result,
+    data: forViewer(result, user),
   })
 })
 
@@ -25,7 +25,7 @@ const publicCheckoutPreview = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Public checkout financial breakdown preview calculated successfully!',
-    data: result,
+    data: forViewer(result),
   })
 })
 
@@ -41,7 +41,7 @@ const createBooking = catchAsync(async (req, res) => {
     message: isConfirmed
       ? 'Booking created and initial 20% payment processed successfully!'
       : 'Booking request submitted successfully! Awaiting professional approval.',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -57,7 +57,7 @@ const cancelBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: hideAdminNotes(result.booking, user.role),
+    data: forViewer(result.booking, user),
   })
 })
 
@@ -73,7 +73,7 @@ const customerCancelBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: hideAdminNotes(result.booking, user.role),
+    data: forViewer(result.booking, user),
   })
 })
 
@@ -89,7 +89,7 @@ const artistCancelBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: hideAdminNotes(result.booking, user.role),
+    data: forViewer(result.booking, user),
   })
 })
 
@@ -101,7 +101,7 @@ const getMyBookings = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Bookings retrieved successfully!',
-    data: hideAdminNotes(result.bookings, user.role),
+    data: forViewer(result.bookings, user),
     meta: result.meta,
   })
 })
@@ -117,7 +117,7 @@ const getBookingById = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking details retrieved successfully!',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -178,7 +178,7 @@ const payBalance = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: hideAdminNotes(result.booking, user.role),
+    data: forViewer(result.booking, user),
   })
 })
 
@@ -194,7 +194,7 @@ const acceptBooking = catchAsync(async (req, res) => {
     message: isConfirmed
       ? 'Booking accepted and deposit charged successfully!'
       : 'Booking accepted, awaiting client payment.',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -210,7 +210,7 @@ const confirmBookingPayment = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking confirmed and deposit paid successfully!',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -226,7 +226,7 @@ const declineBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking declined successfully!',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -244,7 +244,7 @@ const completeBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking completed successfully!',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -260,7 +260,7 @@ const customerSign = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Client signature submitted successfully!',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -276,7 +276,7 @@ const requestReschedule = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Reschedule request submitted successfully!',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -295,7 +295,7 @@ const respondReschedule = catchAsync(async (req, res) => {
       req.body.action === 'accept'
         ? 'Reschedule request accepted and booking updated!'
         : 'Reschedule request declined.',
-    data: hideAdminNotes(result, user.role),
+    data: forViewer(result, user),
   })
 })
 
@@ -318,7 +318,7 @@ const reportArtistNoShowHandler = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: hideAdminNotes(result.booking, user.role),
+    data: forViewer(result.booking, user),
   })
 })
 
@@ -329,7 +329,7 @@ const verifyArtistNoShowHandler = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: hideAdminNotes(result.booking, user.role),
+    data: forViewer(result.booking, user),
   })
 })
 
@@ -345,7 +345,7 @@ const reportCustomerNoShow = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: hideAdminNotes(result.booking, user.role),
+    data: forViewer(result.booking, user),
   })
 })
 
@@ -361,7 +361,7 @@ const verifyCustomerNoShow = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: hideAdminNotes(result.booking, user.role),
+    data: forViewer(result.booking, user),
   })
 })
 
@@ -411,7 +411,7 @@ const getBookingTimeline = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking timeline retrieved successfully!',
-    data: result,
+    data: forViewer(result, user),
   })
 })
 
