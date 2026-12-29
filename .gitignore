@@ -4,8 +4,6 @@ node_modules/
 
 # --- Environment Variables (Crucial for Security) ---
 # This ignores .env files in the root and inside all subfolders
-.env 
-.env.*
 *env
 !.env.example
 
@@ -25,7 +23,6 @@ mongod.lock
 
 # --- OS & IDE Files ---
 .DS_Store
-.vscode/
 .idea/
 *.suo
 *.ntvs*
@@ -116,8 +113,6 @@ web_modules/
 .yarn-integrity
 
 # dotenv environment variable files
-.env
-.env.*
 !.env.example
 
 # parcel-bundler cache (https://parceljs.org/)
@@ -191,3 +186,4 @@ dist
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
+config.bat

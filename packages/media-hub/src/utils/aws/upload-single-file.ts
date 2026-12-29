@@ -1,5 +1,6 @@
 import type { UploadedFile } from '../../types'
 import { senitizeFileName } from '../sanitize-file-name'
+import { verifyFileContent } from '../detect-file-type'
 import { s3Client } from '../../configs/aws.config'
 import { PutObjectCommand } from '@aws-sdk/client-s3'
 import httpStatus from 'http-status'
@@ -7,8 +8,12 @@ import { AppError } from '@repo/shared'
 
 export const uploadSingleFileToS3 = async (
   file: Express.Multer.File,
-  folder: string
+  folder: string,
+  options: { isPrivate?: boolean } = {}
 ): Promise<UploadedFile> => {
+  // Outside the try: a bad file is the client's mistake (400), not a failed upload (500)
+  const contentType = verifyFileContent(file)
+
   try {
     const key = senitizeFileName(file, folder)
 
@@ -19,9 +24,9 @@ export const uploadSingleFileToS3 = async (
         Bucket: process.env.AWS_S3_BUCKET_NAME as string,
         Key: key,
         Body: file.buffer,
-        ContentType: file.mimetype,
+        ContentType: contentType,
         ContentDisposition: 'inline',
-        ACL: 'public-read',
+        ACL: options.isPrivate ? 'private' : 'public-read',
       })
     )
 

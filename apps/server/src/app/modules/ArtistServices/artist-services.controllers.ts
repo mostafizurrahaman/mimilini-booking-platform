@@ -57,13 +57,19 @@ const togglePopular = catchAsync(async (req, res) => {
 })
 
 /** An artist's email and phone are for admins only. */
-const hideArtistContacts = (rows: any[], role?: string) =>
+const isAdminRole = (role?: string) =>
   role === AuthRoles.ADMIN || role === AuthRoles.SUPER_ADMIN
+
+const hideArtistContacts = (rows: any[], role?: string) =>
+  isAdminRole(role)
     ? rows
     : rows.map(({ artistEmail: _email, artistPhone: _phone, ...row }) => row)
 
 const getAllArtistServices = catchAsync(async (req, res) => {
-  const result = await artistServicesServices.getAllArtistServices(req.query)
+  const result = await artistServicesServices.getAllArtistServices(
+    req.query,
+    isAdminRole((req as any).user?.role)
+  )
   const data = hideArtistContacts(result.data, (req as any).user?.role)
 
   sendResponse(res, {
@@ -75,7 +81,10 @@ const getAllArtistServices = catchAsync(async (req, res) => {
   })
 })
 const getAllActiveArtistServices = catchAsync(async (req, res) => {
-  const result = await artistServicesServices.getAllActiveArtistServices(req.query)
+  const result = await artistServicesServices.getAllActiveArtistServices(
+    req.query,
+    isAdminRole((req as any).user?.role)
+  )
   const data = hideArtistContacts(result.data, (req as any).user?.role)
 
   sendResponse(res, {

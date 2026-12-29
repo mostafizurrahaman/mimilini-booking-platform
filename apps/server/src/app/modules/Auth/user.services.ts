@@ -49,6 +49,7 @@ import mongoose, { type PipelineStage } from 'mongoose'
 import { renderEmail, ResetPasswordOTPEmail, SignupOTPEmail } from '@repo/email-templates'
 import { sendEmail } from '@repo/email-sender'
 import { deleteSingleFileFromS3, uploadSingleFileToS3, type TMulterFile } from '@repo/media-hub'
+import { withSignedDocuments } from '../ArtistProfile/identity-documents'
 
 import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import { getNewOtp } from '@app/libs/get-new-otp'
@@ -1158,6 +1159,7 @@ const getMe = async (user: IUser) => {
     if (result.artistProfile) {
       result.artistProfile.availableBalance = availableBalance
       result.artistProfile.pendingBalance = pendingBalance
+      result.artistProfile = await withSignedDocuments(result.artistProfile)
     }
   }
 

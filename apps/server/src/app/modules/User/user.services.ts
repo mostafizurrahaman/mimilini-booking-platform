@@ -18,6 +18,7 @@ import { Types, type PipelineStage } from 'mongoose'
 import httpStatus from 'http-status'
 import moment from 'moment-timezone'
 import { AppError } from 'packages/shared/src'
+import { withSignedDocuments } from '../ArtistProfile/identity-documents'
 
 // ?? Get all user:
 const getAllUsers = async (user: IUser, query: TGetAllUserQueryType) => {
@@ -214,7 +215,7 @@ const getAllUsers = async (user: IUser, query: TGetAllUserQueryType) => {
 
   const aggregated = await User.aggregate(pipeline)
 
-  const data = aggregated?.[0]?.data || []
+  const data = await Promise.all((aggregated?.[0]?.data || []).map(withSignedDocuments))
   const total = aggregated?.[0]?.meta?.[0]?.total || 0
 
   return {
@@ -491,7 +492,7 @@ const getVerificationsDocs = async (user: IUser, query: TGetVerificationsDocsQue
 
   const aggregated = await User.aggregate(pipeline)
 
-  const data = aggregated?.[0]?.data || []
+  const data = await Promise.all((aggregated?.[0]?.data || []).map(withSignedDocuments))
   const total = aggregated?.[0]?.meta?.[0]?.total || 0
 
   return {
@@ -640,7 +641,7 @@ const getUserDetailsById = async (id: string) => {
     throw new AppError(httpStatus.BAD_REQUEST, 'User not found.')
   }
 
-  if (user) return user
+  if (user) return withSignedDocuments(user)
 }
 
 export const userServices = {

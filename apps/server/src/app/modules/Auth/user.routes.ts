@@ -100,11 +100,11 @@ router.patch(
 // 12. Change Profile picture:
 router.patch(
   '/change-profile',
+  auth(),
   multerFactory({
     category: 'image',
     maxSizeInMB: 10,
   }).single('profileImage'),
-  auth(),
   AuthController.changeProfilePicture
 )
 

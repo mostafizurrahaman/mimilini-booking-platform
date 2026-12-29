@@ -10,22 +10,22 @@ const router: Router = express.Router()
 
 router.post(
   '/',
+  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   multerFactory({
     category: 'image',
     maxSizeInMB: 10,
   }).single('beautyImage'),
-  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   validateRequest(beautyInspirationValidations.createBeautyInspirationSchema),
   beautyInspirationControllers.createBeautyInspiration
 )
 
 router.patch(
   '/:id',
+  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   multerFactory({
     category: 'image',
     maxSizeInMB: 10,
   }).single('image'),
-  auth(AuthRoles.ADMIN, AuthRoles.SUPER_ADMIN),
   validateRequest(beautyInspirationValidations.updateBeautyInspirationSchema),
   beautyInspirationControllers.updateBeautyInspiration
 )

@@ -672,10 +672,12 @@ const validatePromoCode = async (
       isAdminOffer: true,
     })
 
-    if (!promo) {
-      promo = await PromoCode.findOne({
-        promoCode: normalizedCode,
-      })
+    // A professional's own code cannot be checked without knowing which professional
+    if (!promo && (await PromoCode.exists({ promoCode: normalizedCode }))) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'Select the professional first to use this promo code.'
+      )
     }
   }
 

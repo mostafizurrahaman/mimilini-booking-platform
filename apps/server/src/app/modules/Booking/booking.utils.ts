@@ -201,6 +201,60 @@ export const artistFundedDiscount = (booking: any): number => {
   return gap > 0.01 ? Math.min(booking.discountAmount, gap) : 0
 }
 
+/** What the platform takes and the professional gets, including the professional's own documents. */
+const PROFESSIONAL_ONLY_FIELDS = [
+  'artistNetPayout',
+  'artistPayout',
+  'artistNetShare',
+  'platformCommissionPercentage',
+  'platformCommissionAmount',
+  'platformCommissionGst',
+  'totalPlatformEarnings',
+  'stripeInitialFee',
+  'stripeBalanceFee',
+  'stripeAdvanceFee',
+  'stripeFeeBorne',
+  'advanceNetToArtist',
+  'marketplaceFee',
+  'marketplaceFeeGst',
+  'artistStripeInvoiceId',
+  'artistStripeInvoiceUrl',
+  'artistStripeInvoicePdf',
+  'artistCustomPdf',
+]
+
+/**
+ * A response as this viewer may see it: admin notes are for admins, money between the platform
+ * and the professional is for that professional and admins. Returns a copy.
+ */
+export const forViewer = <T>(data: T, user?: { _id?: any; role?: string | undefined } | null): T => {
+  if (data == null || user?.role === 'admin' || user?.role === 'super_admin') return data
+  const viewerId = user?._id ? String(user._id) : null
+  const strip = (node: any, isProfessional: boolean) => {
+    if (!node || typeof node !== 'object') return
+    // Whose booking this is decides it: a professional can also book someone else
+    const owner = node.artist ?? node.booking?.artist
+    const ownerId = typeof owner === 'string' ? owner : owner?._id || owner?.id
+    const mayKeep = ownerId ? String(ownerId) === viewerId : isProfessional
+    if (!mayKeep) for (const field of PROFESSIONAL_ONLY_FIELDS) delete node[field]
+    for (const child of Object.values(node)) strip(child, mayKeep)
+  }
+  const copy = hideAdminNotes(data, user?.role)
+  strip(copy, user?.role === 'artist')
+  return copy
+}
+
+/**
+ * What a cancelled booking still pays the professional: their part of a late cancellation
+ * (`cancellationFeeCharged` is the kept deposit plus that part), otherwise nothing.
+ */
+export const cancelledArtistPayout = (booking: any): number =>
+  booking.depositForfeited
+    ? round2(
+        Math.max(0, (booking.cancellationFeeCharged || 0) - (booking.initialPayment?.amount || 0))
+      )
+    : 0
+
 /** Admin internal notes never leave the server for anyone but an admin. */
 export const hideAdminNotes = <T>(data: T, role?: string): T => {
   if (data == null || role === 'admin' || role === 'super_admin') return data
@@ -513,19 +567,32 @@ export const calculateDistanceKm = (
  */
 export const resolveFinalDisplayedPdfUrl = (
   booking: any,
-  role?: string
+  role?: string,
+  viewerId?: unknown
 ): {
   finalDisplayedPdfUrl: string | null
   pdfType: 'invoice' | 'rcti' | 'receipt' | 'credit_note' | null
   label: string
 } => {
-  const isArtist = role === 'artist'
+  // A professional who booked someone else is the customer of that booking
+  const artistId = booking.artist?._id || booking.artist
+  const isArtist =
+    role === 'artist' && (!viewerId || !artistId || String(artistId) === String(viewerId))
   const isCancelled =
     booking.status === 'cancelled' ||
     booking.status === 'declined' ||
     booking.status === 'no_show'
 
-  // 1. Cancelled / Declined bookings -> Show Credit Note (if exists) or customer invoice
+  // 1. Cancelled / Declined bookings -> Show Credit Note (if exists) or customer invoice.
+  // The professional never gets the client's documents: only their own (below).
+  if (isCancelled && isArtist) {
+    const ownUrl = booking.artistCustomPdf || booking.artistStripeInvoicePdf || null
+    return {
+      finalDisplayedPdfUrl: ownUrl,
+      pdfType: ownUrl ? 'rcti' : null,
+      label: ownUrl ? 'Professional Adjustment Note / RCTI' : 'No Document',
+    }
+  }
   if (isCancelled) {
     const creditNoteUrl =
       booking.customCreditNotePdf || booking.creditNotePdfUrl || null
