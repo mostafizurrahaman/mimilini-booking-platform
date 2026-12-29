@@ -3,6 +3,7 @@ import httpStatus from 'http-status'
 import { getUserFromRequest } from '@app/libs'
 import { BOOKING_STATUS } from '@repo/db'
 import { bookingServices } from './booking.services'
+import { hideAdminNotes } from './booking.utils'
 import { reportArtistNoShow, verifyArtistNoShow } from '../Quote/quote.cancellation'
 
 const checkoutPreview = catchAsync(async (req, res) => {
@@ -40,7 +41,7 @@ const createBooking = catchAsync(async (req, res) => {
     message: isConfirmed
       ? 'Booking created and initial 20% payment processed successfully!'
       : 'Booking request submitted successfully! Awaiting professional approval.',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -56,7 +57,7 @@ const cancelBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: result.booking,
+    data: hideAdminNotes(result.booking, user.role),
   })
 })
 
@@ -72,7 +73,7 @@ const customerCancelBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: result.booking,
+    data: hideAdminNotes(result.booking, user.role),
   })
 })
 
@@ -88,7 +89,7 @@ const artistCancelBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: result.booking,
+    data: hideAdminNotes(result.booking, user.role),
   })
 })
 
@@ -100,7 +101,7 @@ const getMyBookings = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Bookings retrieved successfully!',
-    data: result.bookings,
+    data: hideAdminNotes(result.bookings, user.role),
     meta: result.meta,
   })
 })
@@ -116,7 +117,7 @@ const getBookingById = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking details retrieved successfully!',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -177,7 +178,7 @@ const payBalance = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: result.booking,
+    data: hideAdminNotes(result.booking, user.role),
   })
 })
 
@@ -193,7 +194,7 @@ const acceptBooking = catchAsync(async (req, res) => {
     message: isConfirmed
       ? 'Booking accepted and deposit charged successfully!'
       : 'Booking accepted, awaiting client payment.',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -209,7 +210,7 @@ const confirmBookingPayment = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking confirmed and deposit paid successfully!',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -225,7 +226,7 @@ const declineBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking declined successfully!',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -243,7 +244,7 @@ const completeBooking = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Booking completed successfully!',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -259,7 +260,7 @@ const customerSign = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Client signature submitted successfully!',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -275,7 +276,7 @@ const requestReschedule = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Reschedule request submitted successfully!',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -294,7 +295,7 @@ const respondReschedule = catchAsync(async (req, res) => {
       req.body.action === 'accept'
         ? 'Reschedule request accepted and booking updated!'
         : 'Reschedule request declined.',
-    data: result,
+    data: hideAdminNotes(result, user.role),
   })
 })
 
@@ -317,7 +318,7 @@ const reportArtistNoShowHandler = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: result.booking,
+    data: hideAdminNotes(result.booking, user.role),
   })
 })
 
@@ -328,7 +329,7 @@ const verifyArtistNoShowHandler = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: result.booking,
+    data: hideAdminNotes(result.booking, user.role),
   })
 })
 
@@ -344,7 +345,7 @@ const reportCustomerNoShow = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: result.booking,
+    data: hideAdminNotes(result.booking, user.role),
   })
 })
 
@@ -360,7 +361,7 @@ const verifyCustomerNoShow = catchAsync(async (req, res) => {
     success: true,
     statusCode: httpStatus.OK,
     message: result.message,
-    data: result.booking,
+    data: hideAdminNotes(result.booking, user.role),
   })
 })
 

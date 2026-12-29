@@ -22,6 +22,7 @@ import moment from 'moment-timezone'
 import { Types } from 'mongoose'
 import { uploadMultipleFileToS3, uploadSingleFileToS3 } from 'packages/media-hub/src'
 import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
+import { escapeRegex } from '@app/libs/escape-regex'
 
 const validateObjectId = (id: string, label = 'ID') => {
   if (!Types.ObjectId.isValid(id)) {
@@ -36,6 +37,17 @@ const getInitials = (name?: string | null): string => {
     return `${parts[0]![0] || ''}${parts[1]![0] || ''}`.toUpperCase()
   }
   return (name.charAt(0) || 'U').toUpperCase()
+}
+
+const isAdminUser = (user: IUser) =>
+  user.role === AuthRoles.ADMIN || user.role === AuthRoles.SUPER_ADMIN
+
+/** Who reported a review, fake flags and admin warnings are for admins only. */
+const forViewer = (review: any, user: IUser) => {
+  if (!review || isAdminUser(user)) return review
+  const { reports, reportsCount, isFakeFlagged, adminWarningCount, ...visible } =
+    typeof review.toObject === 'function' ? review.toObject() : review
+  return visible
 }
 
 /**
@@ -261,7 +273,7 @@ const createReview = async (
     logger.warn('[Review Notification] Failed to notify artist:', notifErr)
   }
 
-  return review
+  return forViewer(review, user)
 }
 
 /**
@@ -290,11 +302,11 @@ const getCustomerStories = async (query: {
   }
 
   if (query.serviceName?.trim()) {
-    filter.serviceName = { $regex: query.serviceName.trim(), $options: 'i' }
+    filter.serviceName = { $regex: escapeRegex(query.serviceName.trim()), $options: 'i' }
   }
 
   if (query.searchTerm?.trim()) {
-    const regex = new RegExp(query.searchTerm.trim(), 'i')
+    const regex = new RegExp(escapeRegex(query.searchTerm.trim()), 'i')
     filter.$or = [{ comment: regex }, { serviceName: regex }, { location: regex }]
   }
 
@@ -696,7 +708,7 @@ const getReviewByBooking = async (user: IUser, bookingId: string) => {
 
   const isCustomer = String(customerObj?._id || booking.customer) === String(user._id)
   const isArtist = String(artistObj?._id || booking.artist) === String(user._id)
-  const isAdmin = user.role === AuthRoles.ADMIN || user.role === AuthRoles.SUPER_ADMIN
+  const isAdmin = isAdminUser(user)
 
   if (!isCustomer && !isArtist && !isAdmin) {
     throw new AppError(httpStatus.FORBIDDEN, 'You do not have access to this booking review')
@@ -753,7 +765,7 @@ const getReviewByBooking = async (user: IUser, bookingId: string) => {
     },
     tagOptions: REVIEW_TAG_OPTIONS,
     hasReviewed: Boolean(existingReview),
-    review: existingReview || null,
+    review: forViewer(existingReview, user) || null,
   }
 }
 
@@ -787,7 +799,7 @@ const getMyReviews = async (
   ])
 
   return {
-    reviews,
+    reviews: reviews.map((review) => forViewer(review, user)),
     meta: {
       page,
       limit,
@@ -818,7 +830,7 @@ const replyToReview = async (user: IUser, reviewId: string, comment: string) => 
   }
 
   await review.save()
-  return review
+  return forViewer(review, user)
 }
 
 /**
@@ -862,13 +874,16 @@ const reportReview = async (
 
   await review.save()
 
-  return {
-    _id: review._id,
-    reviewNumber: review.reviewNumber,
-    moderationStatus: review.moderationStatus,
-    reportsCount: review.reportsCount,
-    isFakeFlagged: review.isFakeFlagged,
-  }
+  return forViewer(
+    {
+      _id: review._id,
+      reviewNumber: review.reviewNumber,
+      moderationStatus: review.moderationStatus,
+      reportsCount: review.reportsCount,
+      isFakeFlagged: review.isFakeFlagged,
+    },
+    user
+  )
 }
 
 /**
@@ -947,12 +962,9 @@ const getAdminReviewModeration = async (query: {
   }
 
   if (query.searchTerm?.trim()) {
-    const regex = new RegExp(query.searchTerm.trim(), 'i')
-    filter.$or = [
-      { reviewNumber: regex },
-      { comment: regex },
-      { serviceName: regex },
-    ]
+    const regex = new RegExp(escapeRegex(query.searchTerm.trim()), 'i')
+    // $and keeps the tab's own $or (the reported tab) in force
+    filter.$and = [{ $or: [{ reviewNumber: regex }, { comment: regex }, { serviceName: regex }] }]
   }
 
   // 3. Sorting: 'newest' | 'lowest_rating' | 'highest_rating'

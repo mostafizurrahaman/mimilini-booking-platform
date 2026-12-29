@@ -7,6 +7,7 @@ import {
   optionalDate,
   sortingOrderValues,
   sortOrder,
+  requiredStrBoolean,
 } from '@repo/shared'
 import { categorySortableFields } from '@repo/db'
 
@@ -26,7 +27,10 @@ const updateCategorySchema = z.object({
   params: z.object({
     id: requiredString('ID'),
   }),
-  body: createCategorySchema.shape.body.partial(),
+  // No default here: partial() keeps it, which re-activated a category on any edit
+  body: createCategorySchema.shape.body.partial().extend({
+    isActive: requiredStrBoolean('Is active').optional(),
+  }),
 })
 
 const getAllCategorySchema = z.object({

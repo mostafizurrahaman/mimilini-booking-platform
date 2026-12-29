@@ -68,8 +68,18 @@ import {
   round2,
   resolveFinalDisplayedPdfUrl,
   resolveCancellationNoticeTexts,
+  artistFundedDiscount,
+  closePendingReschedule,
   QUOTE_BALANCE_DAYS_BEFORE,
 } from './booking.utils'
+import {
+  findBookingPromo,
+  holdPromoForClient,
+  isPromoForArtist,
+  releaseBookingPromo,
+  returnPromoSlot,
+  takePromoSlot,
+} from '../PromoCode/promo-code.booking'
 import {
   generateBookingTaxInvoice,
   generateBalancePaymentReceipt,
@@ -274,9 +284,7 @@ const checkoutPreview = async (user: IUser, input: ICheckoutPreviewInput) => {
   // Promo code
   let promoDoc = null
   if (input.promoCode) {
-    promoDoc = await PromoCode.findOne({
-      promoCode: input.promoCode.toUpperCase().trim(),
-    })
+    promoDoc = await findBookingPromo(input.promoCode, input.artist)
     if (promoDoc) {
       const alreadyUsed = await PromoCodeUsage.exists({
         user: user._id,
@@ -457,9 +465,7 @@ const publicCheckoutPreview = async (input: IPublicCheckoutPreviewInput) => {
   // Promo code check
   let promoDoc = null
   if (input.promoCode) {
-    promoDoc = await PromoCode.findOne({
-      promoCode: input.promoCode.toUpperCase().trim(),
-    })
+    promoDoc = await findBookingPromo(input.promoCode, input.artist)
   }
 
   const breakdown = calculateBookingBreakdown({
@@ -765,9 +771,7 @@ const createBookingUnlocked = async (user: IUser, input: ICreateBookingInput) =>
   // 5. Promo Code check
   let promoDoc = null
   if (input.promoCode) {
-    promoDoc = await PromoCode.findOne({
-      promoCode: input.promoCode.toUpperCase().trim(),
-    })
+    promoDoc = await findBookingPromo(input.promoCode, input.artist)
     if (!promoDoc) {
       throw new AppError(httpStatus.BAD_REQUEST, 'Invalid promo code')
     }
@@ -873,6 +877,36 @@ const createBookingUnlocked = async (user: IUser, input: ICreateBookingInput) =>
     }
   }
 
+  // 8a. Hold the promo before any money moves, so two requests cannot both use the last one
+  const appliedPromo = promoDoc && breakdown.discountAmount > 0 ? promoDoc : null
+  let promoSlotTaken = false
+  if (appliedPromo) {
+    await holdPromoForClient({
+      promoId: appliedPromo._id,
+      userId: user._id,
+      discountAmount: breakdown.discountAmount,
+    })
+  }
+  const releasePromoHold = async () => {
+    if (!appliedPromo) return
+    if (promoSlotTaken) await returnPromoSlot(appliedPromo._id)
+    promoSlotTaken = false
+    await PromoCodeUsage.deleteOne({ promoCode: appliedPromo._id, user: user._id })
+  }
+
+  let booking: any
+  try {
+  // Only a charge made now counts against the usage limit; a request counts when accepted
+  if (appliedPromo && isQuickBooking) {
+    promoSlotTaken = await takePromoSlot(appliedPromo._id)
+    if (!promoSlotTaken) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'This promo code has reached its maximum usage limit.'
+      )
+    }
+  }
+
   // 8b. Debit wallet credit after the card checks, so a rejected request never loses credit
   if (breakdown.platformCreditApplied > 0) {
     await walletServices.debitUserWallet({
@@ -950,13 +984,14 @@ const createBookingUnlocked = async (user: IUser, input: ICreateBookingInput) =>
     bookingStatus = BOOKING_STATUS.REQUESTED
   }
 
-  // 11. Increment promo code usage if applied (only for immediately captured bookings)
-  if (promoDoc && breakdown.discountAmount > 0 && initialStatus === 'captured') {
-    await PromoCode.findByIdAndUpdate(promoDoc._id, { $inc: { usageCount: 1 } })
+  // 11. Not charged after all: give the use back to the code
+  if (promoSlotTaken && initialStatus !== 'captured') {
+    await returnPromoSlot(appliedPromo!._id)
+    promoSlotTaken = false
   }
 
   // 12. Create Booking Document
-  const booking = await Booking.create({
+  booking = await Booking.create({
     bookingNumber,
     bookingGroupId,
     customer: user._id,
@@ -1009,18 +1044,24 @@ const createBookingUnlocked = async (user: IUser, input: ICreateBookingInput) =>
     stripeInitialFee: breakdown.stripeInitialFee,
     stripeBalanceFee: breakdown.stripeBalanceFee,
     artistNetPayout: breakdown.artistNetPayout,
-    promoCode: promoDoc?._id || null,
-    promoCodeText: promoDoc?.promoCode || null,
+    promoCode: appliedPromo?._id || null,
+    promoCodeText: appliedPromo?.promoCode || null,
   })
+  } catch (err) {
+    await releasePromoHold()
+    throw err
+  }
 
-  // 12b. Record PromoCodeUsage to reserve/consume single-use immediately upon booking creation
-  if (promoDoc && breakdown.discountAmount > 0) {
-    await PromoCodeUsage.create({
-      promoCode: promoDoc._id,
-      user: user._id,
-      booking: booking._id,
-      discountAmount: breakdown.discountAmount,
-    })
+  // 12b. Point the held promo use at its booking
+  if (appliedPromo) {
+    try {
+      await PromoCodeUsage.updateOne(
+        { promoCode: appliedPromo._id, user: user._id },
+        { $set: { booking: booking._id } }
+      )
+    } catch (usageErr: any) {
+      logger.warn(`[Promo] Could not link usage to booking ${bookingNumber}: ${usageErr?.message}`)
+    }
   }
 
   // 13. Issue official Stripe Tax Invoice if payment captured immediately
@@ -1362,9 +1403,7 @@ const customerCancelUnlocked = async (
       })
     }
 
-    if (booking.promoCode) {
-      await PromoCodeUsage.deleteOne({ promoCode: booking.promoCode, user: booking.customer._id })
-    }
+    await releaseBookingPromo(booking, false)
 
     await booking.save()
 
@@ -1408,12 +1447,8 @@ const customerCancelUnlocked = async (
   const hoursUntilAppointment = appointmentDateTime.diff(moment(), 'hours', true)
 
   // Release promo code if applied and deposit was captured
-  if (booking.promoCode && isInitialPaid) {
-    await PromoCode.findByIdAndUpdate(booking.promoCode, { $inc: { usageCount: -1 } })
-    await PromoCodeUsage.deleteOne({
-      promoCode: booking.promoCode,
-      user: (booking.customer as any)._id || booking.customer,
-    })
+  if (isInitialPaid) {
+    await releaseBookingPromo(booking, true)
   }
 
   // Void customer Stripe invoice or issue Credit Note if already finalized/paid
@@ -1715,6 +1750,7 @@ const customerCancelUnlocked = async (
   }
 
   booking.status = BOOKING_STATUS.CANCELLED
+  closePendingReschedule(booking)
   booking.cancelledBy = user._id
   booking.cancelledByRole = isAdmin && !isCustomer ? 'admin' : 'customer'
   booking.cancellationReason = cancellationReason || 'Late cancellation by client (<24h)'
@@ -1828,6 +1864,12 @@ const artistCancelUnlocked = async (
     )
   }
   assertNotUnderWayOrDisputed(booking.status)
+  if (!isAdmin && bookingStart(booking).isSameOrBefore(moment())) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'This appointment has already started. It can no longer be cancelled; please contact support.'
+    )
+  }
 
   const isInitialPaid = booking.initialPayment.status === PAYMENT_STAGE_STATUS.CAPTURED
   const isBalancePaid =
@@ -1842,12 +1884,7 @@ const artistCancelUnlocked = async (
   if (!isInitialPaid) {
     closeUnacceptedQuote(booking, cancellationReason.trim())
     // Z-10: free the promo code for the customer (usageCount only rises on deposit capture)
-    if (booking.promoCode) {
-      await PromoCodeUsage.deleteOne({
-        promoCode: booking.promoCode,
-        user: (booking.customer as any)._id || booking.customer,
-      })
-    }
+    await releaseBookingPromo(booking, false)
     booking.status = BOOKING_STATUS.CANCELLED
     if (booking.rescheduleRequest && booking.rescheduleRequest.status === 'pending') {
       booking.rescheduleRequest.status = 'declined'
@@ -1915,12 +1952,8 @@ const artistCancelUnlocked = async (
   const hoursUntilAppointment = appointmentDateTime.diff(moment(), 'hours', true)
 
   // Release promo code if applied and deposit was captured
-  if (booking.promoCode && isInitialPaid) {
-    await PromoCode.findByIdAndUpdate(booking.promoCode, { $inc: { usageCount: -1 } })
-    await PromoCodeUsage.deleteOne({
-      promoCode: booking.promoCode,
-      user: (booking.customer as any)._id || booking.customer,
-    })
+  if (isInitialPaid) {
+    await releaseBookingPromo(booking, true)
   }
 
   // Void Stripe invoices if exist
@@ -2028,6 +2061,7 @@ const artistCancelUnlocked = async (
   }
 
   booking.status = BOOKING_STATUS.CANCELLED
+  closePendingReschedule(booking)
   booking.cancelledBy = user._id
   booking.cancelledByRole = isAdmin && !isArtist ? 'admin' : 'artist'
   booking.cancellationReason = cancellationReason || 'Professional cancelled appointment'
@@ -2226,12 +2260,8 @@ const cancelUnlocked = async (user: IUser, bookingId: string, cancellationReason
   if (booking.source === 'quote') {
     throw new AppError(httpStatus.FORBIDDEN, 'Admin cannot cancel quote bookings')
   }
-  if (booking.promoCode && booking.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
-    await PromoCode.findByIdAndUpdate(booking.promoCode, { $inc: { usageCount: -1 } })
-    await PromoCodeUsage.deleteOne({
-      promoCode: booking.promoCode,
-      user: (booking.customer as any)._id || booking.customer,
-    })
+  if (booking.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
+    await releaseBookingPromo(booking, true)
   }
   await voidOrCreditNoteInvoice(booking.stripeInvoiceId, booking.bookingNumber)
   if (booking.artistStripeInvoiceId) {
@@ -2278,6 +2308,7 @@ const cancelUnlocked = async (user: IUser, bookingId: string, cancellationReason
   }
 
   booking.status = BOOKING_STATUS.CANCELLED
+  closePendingReschedule(booking)
   booking.cancelledBy = user._id
   booking.cancelledByRole = 'admin'
   booking.cancellationReason = cancellationReason || 'Cancelled by admin'
@@ -2547,7 +2578,10 @@ const getBookingById = async (user: IUser, bookingId: string) => {
 
   const [artistReviews, bookingReview] = await Promise.all([
     Review.find({ artist: booking.artist._id, isActive: true }).select('rating').lean(),
-    Review.findOne({ booking: booking._id, isActive: true }).lean(),
+    // Reports and moderation flags are for admins only
+    Review.findOne({ booking: booking._id, isActive: true })
+      .select(isAdmin ? '' : '-reports -reportsCount -isFakeFlagged -adminWarningCount')
+      .lean(),
   ])
 
   const reviewsCount = artistReviews.length
@@ -3460,6 +3494,7 @@ const issueArtistRctiStripeInvoice = async (booking: any) => {
         (booking.platformCommissionAmount || 0) + (booking.platformCommissionGst || 0)
       ).toFixed(2)
       const netPayout = (booking.artistNetPayout || 0).toFixed(2)
+      const ownDiscount = artistFundedDiscount(booking)
 
       // 1. Create the RCTI draft invoice first (days_until_due: 1 so finalizeInvoice never fails due to past due_date)
       const rctiInvoice = await stripe.invoices.create({
@@ -3473,8 +3508,11 @@ const issueArtistRctiStripeInvoice = async (booking: any) => {
           { name: 'Gross Booking Total', value: `$${grossTotal} AUD` },
           { name: 'Platform Fee (20%+GST)', value: `$${platformFee} AUD` },
           { name: 'Net Professional Payout', value: `$${netPayout} AUD` },
+          ...(ownDiscount > 0
+            ? [{ name: 'Your Promo Discount', value: `$${ownDiscount.toFixed(2)} AUD` }]
+            : []),
         ],
-        footer: `Gross Collection: $${grossTotal} AUD | Platform Deductions: $${platformFee} AUD | Net Payout to Professional: $${netPayout} AUD`,
+        footer: `Gross Collection: $${grossTotal} AUD | ${ownDiscount > 0 ? `Your Promo Discount: $${ownDiscount.toFixed(2)} AUD | ` : ''}Platform Deductions: $${platformFee} AUD | Net Payout to Professional: $${netPayout} AUD`,
         metadata: {
           bookingNumber: booking.bookingNumber,
           bookingGroupId,
@@ -3594,6 +3632,13 @@ const issueArtistRctiStripeInvoice = async (booking: any) => {
             amount: booking.stripeBalanceFee,
           })
         }
+        if (ownDiscount > 0) {
+          deductions.push({
+            description: `Your promo code discount (${booking.promoCodeText || 'PROMO'})`,
+            basis: 'Funded by you',
+            amount: ownDiscount,
+          })
+        }
         if ((booking.stripeInitialFee || 0) > 0) {
           deductions.push({
             description: `Initial 20% Processing Fee ($${(booking.stripeInitialFee || 0).toFixed(2)} on Deposit)`,
@@ -3617,12 +3662,14 @@ const issueArtistRctiStripeInvoice = async (booking: any) => {
         const totalDeductions = round2(
           (booking.platformCommissionAmount || 0) +
             (booking.platformCommissionGst || 0) +
-            (booking.stripeBalanceFee || 0)
+            (booking.stripeBalanceFee || 0) +
+            ownDiscount
         )
 
         const settlementSummary = {
           coreServiceNet: round2(
             (booking.servicePrice || 0) -
+              ownDiscount -
               (booking.platformCommissionAmount || 0) -
               (booking.platformCommissionGst || 0)
           ),
@@ -3907,31 +3954,54 @@ const assertNotRefundedOrFailedPayment = (booking: IBooking, action: string) => 
  * Shared helper to execute initial deposit payment (20%) for a booking.
  * Used during auto-charge on artist acceptance and manual customer payment confirmation retry.
  */
-const executeInitialDepositPayment = async ({
-  booking,
-  customerUser,
-  paymentMethodId,
-  usePlatformCredit,
-}: {
+interface IDepositInput {
   booking: any
   customerUser: IUser
   paymentMethodId?: string | undefined
   usePlatformCredit?: boolean | undefined
-}): Promise<{
+}
+
+interface IDepositResult {
   success: boolean
   booking?: any
   clientSecret?: string | undefined
   breakdown?: any
   error?: string | undefined
   closed?: boolean
-}> => {
+}
+
+/** A promo use taken for a deposit that then fails is given back. */
+const executeInitialDepositPayment = async (input: IDepositInput): Promise<IDepositResult> => {
+  const promoHold: { promoId?: any } = {}
+  let result: IDepositResult | undefined
+  try {
+    result = await chargeInitialDeposit(input, promoHold)
+    return result
+  } finally {
+    if (promoHold.promoId && !result?.success) await returnPromoSlot(promoHold.promoId)
+  }
+}
+
+const chargeInitialDeposit = async (
+  { booking, customerUser, paymentMethodId, usePlatformCredit }: IDepositInput,
+  promoHold: { promoId?: any }
+): Promise<IDepositResult> => {
   if (!booking.populated('service')) {
     await booking.populate('service')
   }
 
   const artistId = (booking.artist as any)?._id || booking.artist
   const artistProfile = await ArtistProfile.findOne({ user: artistId })
-  const promoDoc = booking.promoCode ? await PromoCode.findById(booking.promoCode) : null
+  let promoDoc = booking.promoCode ? await PromoCode.findById(booking.promoCode) : null
+  if (promoDoc && !isPromoForArtist(promoDoc, artistId)) promoDoc = null
+  if (promoDoc) {
+    // The client may have used the code on another booking since this one was requested
+    const usage: any = await PromoCodeUsage.findOne({
+      promoCode: promoDoc._id,
+      user: customerUser._id,
+    })
+    if (usage?.booking && String(usage.booking) !== String(booking._id)) promoDoc = null
+  }
   const wallet = await walletServices.getMyWallet(customerUser._id)
   const platformSettings = await PlatformSettings.getSettings()
   const platformCommissionPercent = platformSettings?.platformPercentage ?? 20
@@ -3946,17 +4016,23 @@ const executeInitialDepositPayment = async ({
       ? Boolean(usePlatformCredit)
       : Boolean(booking.usePlatformCredit))
 
-  const breakdown = calculateBookingBreakdown({
-    servicePrice: booking.servicePrice,
-    travelFee: booking.travelFee,
-    parkingFee: booking.parkingFee,
-    isArtistGstRegistered: artistProfile?.isGstRegistered ?? false,
-    promoCode: promoDoc,
-    usePlatformCredit: useCredit,
-    availableWalletCredit: reservedCredit > 0 ? reservedCredit : wallet.balance,
-    platformCommissionPercent,
-    gstPercent,
-  })
+  const breakdownWith = (promoCode: any) =>
+    calculateBookingBreakdown({
+      servicePrice: booking.servicePrice,
+      travelFee: booking.travelFee,
+      parkingFee: booking.parkingFee,
+      isArtistGstRegistered: artistProfile?.isGstRegistered ?? false,
+      promoCode,
+      usePlatformCredit: useCredit,
+      availableWalletCredit: reservedCredit > 0 ? reservedCredit : wallet.balance,
+      platformCommissionPercent,
+      gstPercent,
+    })
+  let breakdown = breakdownWith(promoDoc)
+  if (promoDoc && breakdown.discountAmount > 0) {
+    if (await takePromoSlot(promoDoc._id)) promoHold.promoId = promoDoc._id
+    else breakdown = breakdownWith(null)
+  }
   const creditDebitedNow = reservedCredit > 0 ? 0 : breakdown.platformCreditApplied
 
   // 1. Resolve Stripe Customer
@@ -4114,6 +4190,7 @@ const executeInitialDepositPayment = async ({
       $set: {
         status: BOOKING_STATUS.CONFIRMED,
         platformCreditApplied: breakdown.platformCreditApplied,
+        discountAmount: breakdown.discountAmount,
         'initialPayment.status': PAYMENT_STAGE_STATUS.CAPTURED,
         'initialPayment.amount': breakdown.initialDepositAmount,
         'initialPayment.stripePaymentIntentId': stripePaymentIntentId || null,
@@ -4145,9 +4222,9 @@ const executeInitialDepositPayment = async ({
     }
   }
 
-  // 5. Increment promo code usage if applied
+  // 5. The deposit is taken: the promo use is now spent
+  promoHold.promoId = undefined
   if (promoDoc && breakdown.discountAmount > 0) {
-    await PromoCode.findByIdAndUpdate(promoDoc._id, { $inc: { usageCount: 1 } })
     await PromoCodeUsage.updateOne(
       { promoCode: promoDoc._id, user: customerUser._id },
       {
@@ -4171,8 +4248,20 @@ const executeInitialDepositPayment = async ({
     )
   }
 
+  // The code no longer applies: drop it so a later cancel cannot give back a use it never took
+  if (booking.promoCode && !(breakdown.discountAmount > 0)) {
+    await PromoCodeUsage.deleteOne({
+      promoCode: booking.promoCode,
+      user: customerUser._id,
+      booking: booking._id,
+    })
+    booking.promoCode = null
+    booking.promoCodeText = null
+  }
+
   // 6. Update Booking
   booking.status = BOOKING_STATUS.CONFIRMED
+  booking.discountAmount = breakdown.discountAmount
   booking.platformCreditApplied = breakdown.platformCreditApplied
   booking.totalBookingPrice = breakdown.totalBookingPrice
   booking.initialPayment.amount = breakdown.initialDepositAmount
@@ -4721,17 +4810,7 @@ const declineBooking = async (user: IUser, bookingId: string, reason?: string) =
   }
 
   // Restore promo code usage count only if it was incremented on deposit capture
-  if (booking.promoCode) {
-    if (wasInitialCaptured) {
-      await PromoCode.findByIdAndUpdate(booking.promoCode, {
-        $inc: { usageCount: -1 },
-      })
-    }
-    await PromoCodeUsage.deleteOne({
-      promoCode: booking.promoCode,
-      user: (booking.customer as any)._id || booking.customer,
-    })
-  }
+  await releaseBookingPromo(booking, wasInitialCaptured)
 
   await booking.save()
 
@@ -4766,8 +4845,6 @@ const declineBooking = async (user: IUser, bookingId: string, reason?: string) =
   }
 
   emitBookingStatusUpdate(booking)
-
-  void sendProfessionalSummaryEmail(booking)
 
   return booking
 }
@@ -4852,6 +4929,7 @@ const completeBooking = async (
   }
 
   booking.status = BOOKING_STATUS.COMPLETED
+  closePendingReschedule(booking)
   await booking.save()
 
   await recordBookingHistory({
@@ -5058,7 +5136,13 @@ const customerSignUnlocked = async (
           senderName: user.name,
           senderPicture: user.profileImage,
           title: 'Client Signed Off',
-          message: `Client verified and signed off on booking #${booking.bookingNumber}. Your payout has been released.`,
+          message: `Client verified and signed off on booking #${booking.bookingNumber}. ${
+            booking.completionDetails!.payoutTransferredAt
+              ? 'Your payout has been released.'
+              : netPayout > 0
+                ? `Your payout of $${netPayout} AUD is pending and will be sent automatically.`
+                : 'No further payout is due for this booking.'
+          }`,
           type: NOTIFICATION_TYPE.ORDER_COMPLETE,
           bookingId: booking._id,
           bookingNumber: booking.bookingNumber,
@@ -5356,6 +5440,18 @@ const requestReschedule = async (
 
   await booking.save()
 
+  await recordBookingHistory({
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    status: booking.status,
+    milestone: BOOKING_TIMELINE_MILESTONE.RESCHEDULED,
+    title: 'Reschedule Requested',
+    description: `Reschedule requested to ${payload.newDate} at ${normalizedNewStartTime}`,
+    performedBy: user._id,
+    performedByRole: isArtist ? 'artist' : isCustomer ? 'customer' : 'admin',
+    metadata: { newDate: payload.newDate, newStartTime: normalizedNewStartTime },
+  })
+
   // Notify opponent
   try {
     const opponentId = isArtist ? booking.customer : booking.artist
@@ -5438,6 +5534,15 @@ const respondReschedule = async (
     booking.rescheduleRequest.respondedAt = new Date()
     booking.rescheduleRequest.declineReason = expireReason
     await booking.save()
+    await recordBookingHistory({
+      booking: booking._id,
+      bookingNumber: booking.bookingNumber,
+      status: booking.status,
+      milestone: BOOKING_TIMELINE_MILESTONE.RESCHEDULED,
+      title: 'Reschedule Request Expired',
+      description: `${expireReason}. The original appointment remains in place.`,
+      performedByRole: 'system',
+    })
 
     throw new AppError(
       httpStatus.BAD_REQUEST,
@@ -5515,6 +5620,23 @@ const respondReschedule = async (
   }
 
   await booking.save()
+
+  const accepted = payload.action === 'accept'
+  const newDate = moment(booking.rescheduleRequest.newDate).format('YYYY-MM-DD')
+  const newStartTime = booking.rescheduleRequest.newStartTime
+  await recordBookingHistory({
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    status: booking.status,
+    milestone: BOOKING_TIMELINE_MILESTONE.RESCHEDULED,
+    title: accepted ? 'Reschedule Accepted' : 'Reschedule Declined',
+    description: accepted
+      ? `Reschedule accepted: the appointment is now ${newDate} at ${newStartTime}`
+      : `Reschedule to ${newDate} at ${newStartTime} was declined`,
+    performedBy: user._id,
+    performedByRole: isArtist ? 'artist' : isCustomer ? 'customer' : 'admin',
+    metadata: { newDate, newStartTime },
+  })
 
   // Notify parties of reschedule decision
   try {
@@ -5641,6 +5763,69 @@ const getArtistInboxSummary = async (user: IUser) => {
   }
 }
 
+/** The same records as any other balance capture: transaction, invoices, receipt, timeline. */
+const recordNoShowBalanceCapture = async (booking: any) => {
+  const intentId = booking.balancePayment.stripePaymentIntentId
+  const transactionId = `TXN-${booking.bookingNumber}-02`
+  const customerId = booking.customer?._id || booking.customer
+  try {
+    await PaymentTransaction.findOneAndUpdate(
+      {
+        $or: [
+          ...(intentId ? [{ stripePaymentIntentId: intentId }] : []),
+          { transactionId },
+          { booking: booking._id, type: PAYMENT_TRANSACTION_TYPE.BALANCE_80 },
+        ],
+      },
+      {
+        $set: {
+          transactionId,
+          booking: booking._id,
+          bookingGroupId: booking.bookingGroupId || `GRP-${booking.bookingNumber}`,
+          user: customerId,
+          artist: booking.artist?._id || booking.artist,
+          type: PAYMENT_TRANSACTION_TYPE.BALANCE_80,
+          gateway: PAYMENT_GATEWAY.STRIPE_CONNECT,
+          status: PAYMENT_STATUS.SUCCEEDED,
+          currency: 'AUD',
+          amount: booking.balancePayment.amount,
+          stripePaymentIntentId: intentId,
+          marketplaceFee: 0,
+          marketplaceFeeGst: 0,
+          stripeFeeBorne: booking.stripeBalanceFee,
+          artistNetShare: booking.artistNetPayout,
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    )
+  } catch (txnErr: any) {
+    logger.warn(`[PaymentTransaction] No-show balance audit record notice: ${txnErr?.message}`)
+  }
+
+  await recordBookingHistory({
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    status: booking.status,
+    milestone: BOOKING_TIMELINE_MILESTONE.PAYMENT_COMPLETED,
+    title: 'Balance Payment Completed',
+    description: `Remaining balance ($${booking.balancePayment.amount} AUD) charged with the no-show report`,
+    performedByRole: 'system',
+    metadata: { stripePaymentIntentId: intentId },
+  })
+
+  // The money is in: a failed document must not fail the report
+  try {
+    if (booking.stripeInvoiceId) {
+      await stripe.invoices.pay(booking.stripeInvoiceId, { paid_out_of_band: true }).catch(() => null)
+    }
+    await issueArtistRctiStripeInvoice(booking)
+    await generateAndSaveBookingCustomPdf(booking._id.toString())
+    await generateAndSaveBalanceReceiptPdf(booking._id.toString())
+  } catch (docErr: any) {
+    logger.warn(`[No-Show] Balance documents for ${booking.bookingNumber} failed: ${docErr?.message}`)
+  }
+}
+
 /**
  * Point 6 & 7: Artist reports Customer No-Show or Safety Refusal
  */
@@ -5759,6 +5944,21 @@ const reportCustomerNoShowUnlocked = async (
   }
   await booking.save()
 
+  if (claimedBalance && booking.balancePayment.status === PAYMENT_STAGE_STATUS.CAPTURED) {
+    await recordNoShowBalanceCapture(booking)
+  }
+
+  await recordBookingHistory({
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    status: booking.status,
+    milestone: BOOKING_TIMELINE_MILESTONE.NO_SHOW_REPORTED,
+    title: 'Client No-Show Reported',
+    description: 'Professional reported that the client did not attend',
+    performedBy: user._id,
+    performedByRole: 'artist',
+  })
+
   logger.info(
     `[No-Show Reported] Artist ${user._id} reported customer no-show for booking ${booking.bookingNumber}. Awaiting admin verification.`
   )
@@ -5843,6 +6043,10 @@ const verifyCustomerNoShow = async (
   booking.noShowDetails.isApproved = payload.isApproved
   booking.noShowDetails.adminNotes = payload.adminNotes
 
+  // What really happened to the money, so no message claims more than that
+  let payoutStatus: 'released' | 'pending' | 'none' = 'none'
+  let payoutText = 'No further payout is due for this booking.'
+
   if (payload.isApproved) {
     booking.status = BOOKING_STATUS.NO_SHOW
 
@@ -5900,6 +6104,16 @@ const verifyCustomerNoShow = async (
       transferFailureReason = 'Professional Stripe Connected Account not found'
     }
 
+    if (isTransferSuccessful) {
+      payoutStatus = 'released'
+      payoutText = `Protected payout of $${netPayout} AUD has been released.`
+    } else if (netPayout > 0) {
+      payoutStatus = 'pending'
+      payoutText = isBalanceSettled
+        ? `Protected payout of $${netPayout} AUD is pending and will be sent automatically.`
+        : `Protected payout of $${netPayout} AUD will be sent once the client's remaining balance has been collected.`
+    }
+
     const noShowTxnId = `TXN-${booking.bookingNumber}-NO-SHOW-PAYOUT`
     await PaymentTransaction.findOneAndUpdate(
       { transactionId: noShowTxnId },
@@ -5933,6 +6147,20 @@ const verifyCustomerNoShow = async (
 
   await booking.save()
 
+  await recordBookingHistory({
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    status: booking.status,
+    milestone: BOOKING_TIMELINE_MILESTONE.NO_SHOW_VERIFIED,
+    title: payload.isApproved ? 'No-Show Claim Approved' : 'No-Show Claim Rejected',
+    description: payload.isApproved
+      ? 'Admin approved the client no-show report'
+      : 'Admin rejected the client no-show report',
+    performedBy: adminUser._id,
+    performedByRole: 'admin',
+    metadata: { reported: 'client', isApproved: payload.isApproved, payoutStatus },
+  })
+
   try {
     const customerId = (booking.customer as any)._id || booking.customer
     const artistId = (booking.artist as any)._id || booking.artist
@@ -5954,7 +6182,7 @@ const verifyCustomerNoShow = async (
           sender: adminUser._id,
           senderName: 'Admin',
           title: 'No-Show Claim Approved',
-          message: `Client no-show for booking #${booking.bookingNumber} was approved. Protected payout of $${booking.artistNetPayout} AUD has been released.`,
+          message: `Client no-show for booking #${booking.bookingNumber} was approved. ${payoutText}`,
           type: NOTIFICATION_TYPE.GENERAL,
           bookingId: booking._id,
           bookingNumber: booking.bookingNumber,
@@ -5993,7 +6221,7 @@ const verifyCustomerNoShow = async (
 
   return {
     message: payload.isApproved
-      ? `Client no-show verified and approved. Full payout of ${booking.artistNetPayout} AUD has been released to the professional.`
+      ? `Client no-show verified and approved. ${payoutText}`
       : 'Client no-show claim was rejected by admin.',
     booking,
   }
@@ -6107,13 +6335,17 @@ const getTimelineRoleMessages = (params: {
         artistDescription: 'You completed the service and uploaded proof',
       }
 
-    case BOOKING_TIMELINE_MILESTONE.BOOKING_CLOSED:
+    case BOOKING_TIMELINE_MILESTONE.BOOKING_CLOSED: {
+      const payout = params.metadata?.payoutStatus
       return {
         customerTitle: 'Service Signed Off',
         customerDescription: 'You verified and signed off on the completed service',
         artistTitle: 'Client Signed Off',
-        artistDescription: `${customerName} verified and signed off on the service; payout released`,
+        artistDescription: `${customerName} verified and signed off on the service${
+          payout === 'released' ? '; payout released' : payout === 'pending' ? '; payout pending' : ''
+        }`,
       }
+    }
 
     case BOOKING_TIMELINE_MILESTONE.CANCELLED: {
       if (role === 'customer') {
@@ -6158,6 +6390,24 @@ const getTimelineRoleMessages = (params: {
         }
       }
       if (role === 'system') {
+        const reason = `${t} ${desc}`.toLowerCase()
+        if (reason.includes('balance')) {
+          return {
+            customerTitle: 'Booking Cancelled (Balance Not Paid)',
+            customerDescription:
+              'Booking was cancelled because the remaining balance could not be charged',
+            artistTitle: 'Booking Cancelled (Balance Not Paid)',
+            artistDescription: `The remaining balance could not be charged to ${customerName}`,
+          }
+        }
+        if (!reason.includes('deposit')) {
+          return {
+            customerTitle: 'Booking Cancelled',
+            customerDescription: desc || 'Booking was cancelled automatically',
+            artistTitle: 'Booking Cancelled',
+            artistDescription: desc || 'Booking was cancelled automatically',
+          }
+        }
         return {
           customerTitle: 'Booking Cancelled (Payment Expired)',
           customerDescription:
@@ -6176,6 +6426,26 @@ const getTimelineRoleMessages = (params: {
     }
 
     case BOOKING_TIMELINE_MILESTONE.DECLINED:
+      // Nobody declined an expired request
+      if (role === 'system') {
+        if (t.toLowerCase().includes('quote')) {
+          return {
+            customerTitle: 'Quote Expired',
+            customerDescription: desc || 'The quote expired',
+            artistTitle: 'Quote Expired',
+            artistDescription: desc || 'The quote expired',
+          }
+        }
+        const timeArrived = desc.toLowerCase().includes('appointment time arrived')
+        return {
+          customerTitle: 'Booking Request Expired',
+          customerDescription: timeArrived
+            ? 'Your booking request expired because the appointment time arrived before it was confirmed'
+            : 'Your booking request expired because the professional did not respond in time',
+          artistTitle: 'Booking Request Expired',
+          artistDescription: `The booking request from ${customerName} expired because it was not accepted in time`,
+        }
+      }
       return {
         customerTitle: 'Booking Request Declined',
         customerDescription: `${artistName} was unable to accept your booking request`,
@@ -6184,63 +6454,64 @@ const getTimelineRoleMessages = (params: {
       }
 
     case BOOKING_TIMELINE_MILESTONE.RESCHEDULED: {
-      const isAccepted =
-        t.toLowerCase().includes('accept') || desc.toLowerCase().includes('accept')
-      const isDeclined =
-        t.toLowerCase().includes('decline') || desc.toLowerCase().includes('decline')
+      // Read the title only: the description may quote the reason a person typed
+      const title = t.toLowerCase()
 
-      if (isAccepted) {
-        if (role === 'customer') {
-          return {
-            customerTitle: 'Reschedule Accepted',
-            customerDescription: 'You accepted the new appointment schedule',
-            artistTitle: 'Reschedule Accepted',
-            artistDescription: `${customerName} accepted the new appointment schedule`,
-          }
-        }
+      if (title.includes('expired')) {
+        const text = desc || 'The reschedule request expired. The original appointment remains in place.'
         return {
-          customerTitle: 'Reschedule Accepted',
-          customerDescription: `${artistName} accepted the new appointment schedule`,
-          artistTitle: 'Reschedule Accepted',
-          artistDescription: 'You accepted the new appointment schedule',
+          customerTitle: 'Reschedule Request Expired',
+          customerDescription: text,
+          artistTitle: 'Reschedule Request Expired',
+          artistDescription: text,
         }
       }
 
-      if (isDeclined) {
-        if (role === 'customer') {
-          return {
-            customerTitle: 'Reschedule Declined',
-            customerDescription: 'You declined the reschedule request',
-            artistTitle: 'Reschedule Declined',
-            artistDescription: `${customerName} declined the reschedule request`,
-          }
-        }
+      const { newDate, newStartTime } = params.metadata || {}
+      const when = newDate ? ` to ${newDate} at ${newStartTime}` : ''
+      const actor =
+        role === 'customer' ? customerName : role === 'artist' ? artistName : 'An administrator'
+
+      if (title.includes('accept') || title.includes('decline')) {
+        const verb = title.includes('accept') ? 'accepted' : 'declined'
+        const heading = title.includes('accept') ? 'Reschedule Accepted' : 'Reschedule Declined'
+        const what = `${verb} the reschedule${when}`
         return {
-          customerTitle: 'Reschedule Declined',
-          customerDescription: `${artistName} declined the reschedule request`,
-          artistTitle: 'Reschedule Declined',
-          artistDescription: 'You declined the reschedule request',
+          customerTitle: heading,
+          customerDescription: role === 'customer' ? `You ${what}` : `${actor} ${what}`,
+          artistTitle: heading,
+          artistDescription: role === 'artist' ? `You ${what}` : `${actor} ${what}`,
         }
       }
 
-      // Request stage
-      if (role === 'customer') {
-        return {
-          customerTitle: 'You Requested Reschedule',
-          customerDescription: desc || 'You requested to reschedule the appointment',
-          artistTitle: 'Reschedule Requested by Client',
-          artistDescription: desc || `${customerName} requested to reschedule the appointment`,
-        }
-      }
+      const asked = `asked to move the appointment${when}`
       return {
-        customerTitle: 'Reschedule Requested by Professional',
-        customerDescription: desc || `${artistName} requested to reschedule the appointment`,
-        artistTitle: 'You Requested Reschedule',
-        artistDescription: desc || 'You requested to reschedule the appointment',
+        customerTitle:
+          role === 'customer'
+            ? 'You Requested Reschedule'
+            : role === 'artist'
+              ? 'Reschedule Requested by Professional'
+              : 'Reschedule Requested',
+        customerDescription: role === 'customer' ? `You ${asked}` : `${actor} ${asked}`,
+        artistTitle:
+          role === 'artist'
+            ? 'You Requested Reschedule'
+            : role === 'customer'
+              ? 'Reschedule Requested by Client'
+              : 'Reschedule Requested',
+        artistDescription: role === 'artist' ? `You ${asked}` : `${actor} ${asked}`,
       }
     }
 
     case BOOKING_TIMELINE_MILESTONE.NO_SHOW_REPORTED:
+      if (role === 'customer') {
+        return {
+          customerTitle: 'You Reported a No-Show',
+          customerDescription: 'You reported that the professional did not arrive',
+          artistTitle: 'No-Show Reported',
+          artistDescription: `${customerName} reported that you did not arrive`,
+        }
+      }
       return {
         customerTitle: 'Appointment Issue Reported',
         customerDescription: `${artistName} reported client absence or access issue`,
@@ -6248,13 +6519,30 @@ const getTimelineRoleMessages = (params: {
         artistDescription: 'You submitted a client no-show report for admin verification',
       }
 
-    case BOOKING_TIMELINE_MILESTONE.NO_SHOW_VERIFIED:
+    case BOOKING_TIMELINE_MILESTONE.NO_SHOW_VERIFIED: {
+      const { reported, isApproved, payoutStatus } = params.metadata || {}
+      if (isApproved === false) {
+        const ownByClient = reported === 'professional'
+        return {
+          customerTitle: 'No-Show Claim Rejected',
+          customerDescription: `${ownByClient ? 'Your no-show report' : 'The absence report'} was reviewed and not upheld. Your booking remains active.`,
+          artistTitle: 'No-Show Claim Rejected',
+          artistDescription: `${ownByClient ? 'The no-show report against you' : 'Your client no-show report'} was reviewed and not upheld. The booking remains active.`,
+        }
+      }
       return {
         customerTitle: 'No-Show Claim Processed',
         customerDescription: 'Platform administration reviewed and processed the appointment attendance claim',
         artistTitle: 'No-Show Claim Approved',
-        artistDescription: 'Admin verified client no-show; full payout released',
+        artistDescription: `Admin verified client no-show${
+          payoutStatus === 'released'
+            ? '; payout released'
+            : payoutStatus === 'pending'
+              ? '; payout pending'
+              : ''
+        }`,
       }
+    }
 
     default:
       return {
@@ -6316,6 +6604,63 @@ const recordBookingHistory = async (payload: {
     logger.error(`[BookingHistory] Failed to record booking history: ${err?.message || err}`)
     return null
   }
+}
+
+/**
+ * No-shows handled before they were written to the history: the entries are built from
+ * `noShowDetails` when the timeline is read, and never saved.
+ */
+const withNoShowEntries = (booking: any, items: any[]): any[] => {
+  const details = booking.noShowDetails
+  if (!details?.reportedAt) return items
+  const has = (milestone: string) => items.some((item) => item.milestone === milestone)
+  const idOf = (value: any) => String(value?._id || value)
+  const byClient = idOf(details.reportedBy) === idOf(booking.customer)
+  const entry = (data: Record<string, unknown>) => ({
+    _id: `${data.milestone}-${booking._id}`,
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    status: booking.status,
+    performedBy: null,
+    ...data,
+  })
+  const added: any[] = []
+
+  if (!has(BOOKING_TIMELINE_MILESTONE.NO_SHOW_REPORTED)) {
+    const who = byClient ? 'Professional' : 'Client'
+    added.push(
+      entry({
+        milestone: BOOKING_TIMELINE_MILESTONE.NO_SHOW_REPORTED,
+        title: `${who} No-Show Reported`,
+        description: `${who} no-show reported`,
+        performedByRole: byClient ? 'customer' : 'artist',
+        createdAt: details.reportedAt,
+      })
+    )
+  }
+
+  // A verified professional no-show already has its own cancellation entry
+  const hasOwnEntry = items.some((item) => item.title === 'Professional No-Show Verified')
+  if (details.verifiedAt && !hasOwnEntry && !has(BOOKING_TIMELINE_MILESTONE.NO_SHOW_VERIFIED)) {
+    const title = details.isApproved ? 'No-Show Claim Approved' : 'No-Show Claim Rejected'
+    added.push(
+      entry({
+        milestone: BOOKING_TIMELINE_MILESTONE.NO_SHOW_VERIFIED,
+        title,
+        description: title,
+        performedByRole: 'admin',
+        metadata: {
+          reported: byClient ? 'professional' : 'client',
+          isApproved: Boolean(details.isApproved),
+        },
+        createdAt: details.verifiedAt,
+      })
+    )
+  }
+
+  if (added.length === 0) return items
+  const time = (item: any) => new Date(item.createdAt || 0).getTime()
+  return [...items, ...added].sort((a, b) => time(a) - time(b))
 }
 
 /**
@@ -6445,6 +6790,8 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
     }
   }
 
+  historyItems = withNoShowEntries(booking, historyItems)
+
   const customerName =
     booking.customer?.name || (typeof booking.customer === 'object' ? booking.customer?.name : null) || 'Client'
   const artistName =
@@ -6458,6 +6805,13 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
   const isCustomerViewer = viewerRole === 'customer' || (viewerId && viewerId === customerId)
   const isArtistViewer = viewerRole === 'artist' || (viewerId && viewerId === artistId)
 
+  // Whether the sign-off payout has really left, as of now
+  const signOffPayout = booking.completionDetails?.payoutTransferredAt
+    ? 'released'
+    : booking.completionDetails?.signedAt && booking.artistNetPayout > 0
+      ? 'pending'
+      : undefined
+
   return historyItems.map((item: any) => {
     const roleMsgs = getTimelineRoleMessages({
       milestone: item.milestone,
@@ -6467,7 +6821,10 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
       performedByRole: item.performedByRole,
       customerName,
       artistName,
-      metadata: item.metadata,
+      metadata:
+        item.milestone === BOOKING_TIMELINE_MILESTONE.BOOKING_CLOSED
+          ? { payoutStatus: signOffPayout }
+          : item.metadata,
       note: item.note,
     })
 
@@ -6477,7 +6834,26 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
     // Saved with the client's text only; the professional's saved text is the generic one
     const isQuoteAsk = /^quote (sent|requested)$/i.test(item.title || '')
 
-    if (isQuoteAsk) {
+    // Worked out again here: older rows were saved with wrong text (deposit for every automatic
+    // cancellation, "you declined" for an expiry, "payout released" with nothing sent), and
+    // newer ones without the names
+    const bySystem = (item.performedByRole || 'system') === 'system'
+    const isRecomputed =
+      (bySystem &&
+        (item.milestone === BOOKING_TIMELINE_MILESTONE.CANCELLED ||
+          item.milestone === BOOKING_TIMELINE_MILESTONE.DECLINED)) ||
+      (
+        [
+          BOOKING_TIMELINE_MILESTONE.RESCHEDULED,
+          BOOKING_TIMELINE_MILESTONE.NO_SHOW_REPORTED,
+          BOOKING_TIMELINE_MILESTONE.NO_SHOW_VERIFIED,
+          BOOKING_TIMELINE_MILESTONE.BOOKING_CLOSED,
+        ] as string[]
+      ).includes(item.milestone)
+
+    if (isRecomputed) {
+      // Keeps the texts worked out above
+    } else if (isQuoteAsk) {
       customerTitle = item.customerTitle || roleMsgs.customerTitle
       customerDescription = item.customerDescription || roleMsgs.customerDescription
     } else if (item.milestone === BOOKING_TIMELINE_MILESTONE.BOOKING_CREATED) {
@@ -6503,7 +6879,7 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
       customerDescription = item.customerDescription || roleMsgs.customerDescription
     }
 
-    const useSaved = !isQuoteEntry && !isQuoteAsk
+    const useSaved = !isQuoteEntry && !isQuoteAsk && !isRecomputed
     const artistTitle = (useSaved && item.artistTitle) || roleMsgs.artistTitle
     const artistDescription = (useSaved && item.artistDescription) || roleMsgs.artistDescription
     const systemTitle =

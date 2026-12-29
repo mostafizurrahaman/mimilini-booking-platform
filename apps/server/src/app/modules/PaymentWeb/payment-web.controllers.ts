@@ -7,6 +7,15 @@ const siteLogo =
   configs.site.logo ||
   'https://stunneralert.s3.ap-southeast-2.amazonaws.com/stunner-static/stunner-alert.webp'
 
+/** A query value as one string: repeated parameters arrive as arrays. */
+const queryText = (value: unknown): string => (typeof value === 'string' ? value : '')
+
+const escapeHtml = (value: string) =>
+  value.replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!
+  )
+
 // Base HTML layout
 const getBaseHtml = (title: string, content: string) => `<!DOCTYPE html>
 <html lang="en">
@@ -211,11 +220,18 @@ const getBaseHtml = (title: string, content: string) => `<!DOCTYPE html>
 
 // Render Payment Success Page
 export const renderPaymentSuccess = (req: Request, res: Response) => {
-  const { session_id, bookingNumber, penaltyId, type } = req.query
+  const { type } = req.query
+  // Anyone can open this page with any query: escape every value before it goes into the HTML
+  const session_id = queryText(req.query.session_id)
+  const bookingNumber = queryText(req.query.bookingNumber)
+  const penaltyId = queryText(req.query.penaltyId)
 
   const isPenalty = type === 'penalty_success' || Boolean(penaltyId)
   const transactionType = isPenalty ? 'Penalty Settlement' : 'Booking Payment'
-  const refNumber = (bookingNumber as string) || (penaltyId as string) || (session_id as string)
+  // encodeURIComponent leaves ' alone and throws on a lone surrogate
+  const refNumber = encodeURIComponent(
+    (bookingNumber || penaltyId || session_id).toWellFormed()
+  ).replace(/'/g, '%27')
 
   const content = `
     <div class="icon-wrapper icon-success">
@@ -240,7 +256,7 @@ export const renderPaymentSuccess = (req: Request, res: Response) => {
         bookingNumber
           ? `<div class="detail-row">
               <span class="detail-label">Booking Ref</span>
-              <span class="detail-value">#${bookingNumber}</span>
+              <span class="detail-value">#${escapeHtml(bookingNumber)}</span>
             </div>`
           : ''
       }
@@ -248,7 +264,7 @@ export const renderPaymentSuccess = (req: Request, res: Response) => {
         penaltyId && !bookingNumber
           ? `<div class="detail-row">
               <span class="detail-label">Penalty Ref</span>
-              <span class="detail-value">#${String(penaltyId).slice(-8).toUpperCase()}</span>
+              <span class="detail-value">#${escapeHtml(penaltyId.slice(-8).toUpperCase())}</span>
             </div>`
           : ''
       }
@@ -256,7 +272,7 @@ export const renderPaymentSuccess = (req: Request, res: Response) => {
         session_id && !bookingNumber && !penaltyId
           ? `<div class="detail-row">
               <span class="detail-label">Session ID</span>
-              <span class="detail-value">${String(session_id).slice(0, 16)}...</span>
+              <span class="detail-value">${escapeHtml(session_id.slice(0, 16))}...</span>
             </div>`
           : ''
       }
@@ -299,7 +315,9 @@ export const renderPaymentSuccess = (req: Request, res: Response) => {
 
 // Render Payment Cancel Page
 export const renderPaymentCancel = (req: Request, res: Response) => {
-  const { bookingNumber, penaltyId, type } = req.query
+  const { type } = req.query
+  const bookingNumber = queryText(req.query.bookingNumber)
+  const penaltyId = queryText(req.query.penaltyId)
 
   const isPenalty = type === 'penalty_cancel' || Boolean(penaltyId)
   const transactionType = isPenalty ? 'Penalty Settlement' : 'Booking Payment'
@@ -328,7 +346,7 @@ export const renderPaymentCancel = (req: Request, res: Response) => {
         bookingNumber
           ? `<div class="detail-row">
               <span class="detail-label">Booking Ref</span>
-              <span class="detail-value">#${bookingNumber}</span>
+              <span class="detail-value">#${escapeHtml(bookingNumber)}</span>
             </div>`
           : ''
       }
@@ -336,7 +354,7 @@ export const renderPaymentCancel = (req: Request, res: Response) => {
         penaltyId && !bookingNumber
           ? `<div class="detail-row">
               <span class="detail-label">Penalty Ref</span>
-              <span class="detail-value">#${String(penaltyId).slice(-8).toUpperCase()}</span>
+              <span class="detail-value">#${escapeHtml(penaltyId.slice(-8).toUpperCase())}</span>
             </div>`
           : ''
       }

@@ -1,6 +1,7 @@
 import type { IBookingDoc } from '@repo/db'
 import moment from 'moment-timezone'
 import configs from '@app/configs'
+import { artistFundedDiscount } from './booking.utils'
 
 export interface IBookingTaxInvoice {
   invoiceTitle: 'TAX INVOICE'
@@ -353,6 +354,7 @@ export interface IArtistRctiInvoice {
     platformCommissionGst: number
     totalPlatformDeduction: number
     stripeProcessingFeeBorne: number
+    promoDiscountFunded: number
     netArtistPayout: number
   }
 
@@ -409,6 +411,7 @@ export const generateArtistRctiInvoice = (booking: any): IArtistRctiInvoice => {
       totalPlatformDeduction:
         (booking.platformCommissionAmount || 0) + (booking.platformCommissionGst || 0),
       stripeProcessingFeeBorne: booking.stripeBalanceFee || 0,
+      promoDiscountFunded: artistFundedDiscount(booking),
       netArtistPayout: booking.artistNetPayout || 0,
     },
 

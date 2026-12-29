@@ -2,8 +2,22 @@ import httpStatus from 'http-status'
 import { catchAsync, sendResponse } from '@repo/shared'
 import { reportServices } from './report.services'
 
+/*
+ * validateRequest checks the query but does not write the parsed values back, so numbers are
+ * still strings here (and $skip/$limit reject strings).
+ */
+const numericQuery = (query: Record<string, unknown>, ...keys: string[]) => {
+  const result: Record<string, any> = { ...query }
+  for (const key of keys) {
+    result[key] = Number(query[key]) || undefined
+  }
+  return result
+}
+
 const getFullReportsAnalytics = catchAsync(async (req, res) => {
-  const result = await reportServices.getFullReportsAnalytics(req.query as any)
+  const result = await reportServices.getFullReportsAnalytics(
+    numericQuery(req.query, 'year', 'month')
+  )
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -53,7 +67,9 @@ const getRevenueAnalytics = catchAsync(async (req, res) => {
 })
 
 const getTopArtists = catchAsync(async (req, res) => {
-  const result = await reportServices.getTopArtists(req.query as any)
+  const result = await reportServices.getTopArtists(
+    numericQuery(req.query, 'year', 'limit', 'page')
+  )
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -76,7 +92,9 @@ const getCustomerRetention = catchAsync(async (req, res) => {
 })
 
 const getPopularServices = catchAsync(async (req, res) => {
-  const result = await reportServices.getPopularServices(req.query as any)
+  const result = await reportServices.getPopularServices(
+    numericQuery(req.query, 'limit', 'page')
+  )
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -87,7 +105,9 @@ const getPopularServices = catchAsync(async (req, res) => {
 })
 
 const getLocationAnalytics = catchAsync(async (req, res) => {
-  const result = await reportServices.getLocationAnalytics(req.query as any)
+  // This route has no validation: keep the value a positive whole number
+  const limit = Math.min(100, Math.max(0, Math.floor(Number(req.query.limit) || 0)))
+  const result = await reportServices.getLocationAnalytics({ limit })
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -98,7 +118,7 @@ const getLocationAnalytics = catchAsync(async (req, res) => {
 })
 
 const exportReport = catchAsync(async (req, res) => {
-  const result = await reportServices.exportReport(req.query as any)
+  const result = await reportServices.exportReport(numericQuery(req.query, 'year'))
 
   if (result.format === 'csv') {
     res.setHeader('Content-Type', 'text/csv')

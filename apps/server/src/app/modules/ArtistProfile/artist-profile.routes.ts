@@ -4,6 +4,7 @@ import { artistProfileControllers } from './artist-profile.controllers'
 import { artistProfileValidations } from './artist-profile.validations'
 import { multerFactory } from 'packages/media-hub/src'
 import { auth } from '@app/middlewares/auth'
+import { optionalAuth } from './artist-profile.optional-auth'
 import { AuthRoles } from 'packages/db/src'
 
 const router: Router = express.Router()
@@ -177,6 +178,7 @@ router.post(
 // ?? Get Single Artist Profile View (Screen 15.png):
 router.get(
   '/:artistId',
+  optionalAuth, // public page; a signed-in customer also gets isFavorite
   validateRequest(artistProfileValidations.getArtistDetailsSchema),
   artistProfileControllers.getArtistDetails
 )

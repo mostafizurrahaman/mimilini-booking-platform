@@ -7,6 +7,7 @@ import {
   renderEmail,
 } from '@repo/email-templates'
 import configs from '@app/configs'
+import { artistFundedDiscount } from './booking.utils'
 import { logger } from '@app/libs/logger'
 import moment from 'moment-timezone'
 
@@ -100,6 +101,9 @@ export const sendBookingConfirmationEmail = async (booking: IBookingDoc): Promis
     const ctx = await loadBookingEmailContext(booking)
     if (!ctx) return
 
+    const balance = Number(booking.balancePayment?.amount || 0)
+    const balancePaid = booking.balancePayment?.status === 'captured'
+
     const rendered = await renderEmail(
       BookingConfirmationEmail({
         customerName: ctx.customer.name,
@@ -111,8 +115,9 @@ export const sendBookingConfirmationEmail = async (booking: IBookingDoc): Promis
         location: ctx.location,
         services: ctx.services,
         totalAmount: Number(booking.totalBookingPrice || 0),
-        initialPaid: Number(booking.initialPayment?.amount || 0),
-        balanceDue: Number(booking.balancePayment?.amount || 0),
+        // A quote accepted late is charged in full at once
+        initialPaid: Number(booking.initialPayment?.amount || 0) + (balancePaid ? balance : 0),
+        balanceDue: balancePaid ? 0 : balance,
         companyName: configs.site.name,
         companyLogo: configs.site.logo,
         accentColor: configs.site.primaryColor,
@@ -181,6 +186,7 @@ export const sendProfessionalSummaryEmail = async (booking: IBookingDoc): Promis
         platformFee: Number(booking.platformCommissionAmount || 0),
         platformFeeGst: Number(booking.platformCommissionGst || 0),
         stripeFee: Number(booking.stripeBalanceFee || 0),
+        promoDiscount: artistFundedDiscount(booking),
         netPayout: Number(booking.artistNetPayout || 0),
         invoiceUrl: booking.artistStripeInvoiceUrl || booking.artistCustomPdf || null,
         companyName: configs.site.name,

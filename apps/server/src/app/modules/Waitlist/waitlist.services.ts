@@ -34,7 +34,10 @@ const createWaitlist = async (payload: TCreateWaitlistPayload) => {
  * Retrieves all waitlist entries directly from the Google Spreadsheet with optional search and pagination.
  */
 const getAllWaitlist = async (query: TGetAllWaitlistQuery) => {
-  const { page = 1, limit = 10, searchTerm } = query
+  const { searchTerm } = query
+  // The query arrives as strings: without Number(), skip + limit concatenates
+  const page = Math.max(1, Math.floor(Number(query.page)) || 1)
+  const limit = Math.max(1, Math.floor(Number(query.limit)) || 10)
 
   const allEntries = await getAllWaitlistFromSheet()
 

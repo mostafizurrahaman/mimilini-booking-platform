@@ -1,3 +1,4 @@
+import { AuthRoles } from '@repo/db'
 import { catchAsync, sendResponse } from '@repo/shared'
 import httpStatus from 'http-status'
 import { artistServicesServices } from './artist-services.services'
@@ -55,25 +56,33 @@ const togglePopular = catchAsync(async (req, res) => {
   })
 })
 
+/** An artist's email and phone are for admins only. */
+const hideArtistContacts = (rows: any[], role?: string) =>
+  role === AuthRoles.ADMIN || role === AuthRoles.SUPER_ADMIN
+    ? rows
+    : rows.map(({ artistEmail: _email, artistPhone: _phone, ...row }) => row)
+
 const getAllArtistServices = catchAsync(async (req, res) => {
   const result = await artistServicesServices.getAllArtistServices(req.query)
+  const data = hideArtistContacts(result.data, (req as any).user?.role)
 
   sendResponse(res, {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Services retrieved successfully!',
-    data: result.data,
+    data,
     meta: result.meta,
   })
 })
 const getAllActiveArtistServices = catchAsync(async (req, res) => {
   const result = await artistServicesServices.getAllActiveArtistServices(req.query)
+  const data = hideArtistContacts(result.data, (req as any).user?.role)
 
   sendResponse(res, {
     success: true,
     statusCode: httpStatus.OK,
     message: 'Active services retrieved successfully!',
-    data: result.data,
+    data,
     meta: result.meta,
   })
 })

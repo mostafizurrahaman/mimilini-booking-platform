@@ -4,6 +4,14 @@ import httpStatus from 'http-status'
 import configs from '@app/configs'
 import type { Request } from 'express'
 
+// A suspended user may only settle penalties, contact support, see their profile and log out
+const SUSPENDED_PREFIXES = ['/api/v1/penalties', '/api/v1/chats']
+const SUSPENDED_PATHS = ['/api/v1/auth/me', '/api/v1/auth/profile', '/api/v1/auth/logout']
+
+/** The path alone: the query string is user input and must never grant access. */
+const requestPath = (req: Request) =>
+  (req.originalUrl.split('?')[0] as string).toLowerCase().replace(/\/+$/, '')
+
 export const auth = (...requiredRoles: TAuthRole[]) => {
   return catchAsync(async (req, res, next) => {
     /**
@@ -51,15 +59,10 @@ export const auth = (...requiredRoles: TAuthRole[]) => {
     }
 
     if (user.status === AuthStatus.SUSPENDED) {
+      const path = requestPath(req)
       const isAllowedRoute =
-        req.baseUrl.includes('/penalty') ||
-        req.originalUrl.includes('/penalty') ||
-        req.baseUrl.includes('/penalties') ||
-        req.originalUrl.includes('/penalties') ||
-        req.baseUrl.includes('/chats') ||
-        req.originalUrl.includes('/chats') ||
-        req.originalUrl.includes('/auth/me') ||
-        req.originalUrl.includes('/auth/profile')
+        SUSPENDED_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) ||
+        SUSPENDED_PATHS.includes(path)
       if (!isAllowedRoute) {
         throw new AppError(
           httpStatus.FORBIDDEN,
@@ -111,6 +114,11 @@ const checkArtistPermission = (user: IUser, req: Request) => {
       { method: 'POST', route: '/api/v1/artist' }, // Onboarding submit
       { method: 'PATCH', route: '/api/v1/artist/resubmit' }, // Resubmit docs
       { method: 'GET', route: '/api/v1/artist/verification-status' },
+      // Account basics that must not depend on verification
+      { method: 'POST', route: '/api/v1/auth/changed-password' },
+      { method: 'DELETE', route: '/api/v1/auth/delete-account' },
+      { method: 'POST', route: '/api/v1/notifications/fcm-token' },
+      { method: 'DELETE', route: '/api/v1/notifications/fcm-token' },
       {
         method: 'PATCH',
         route: '/api/artist',

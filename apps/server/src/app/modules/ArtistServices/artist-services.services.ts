@@ -17,6 +17,7 @@ import type {
   TGetMyAllServicesQueryParamsType,
 } from './artist-services.validations'
 import { formatQuery, getSlug } from '@app/libs'
+import { escapeRegex } from '@app/libs/escape-regex'
 
 const createArtistServices = async (user: IUserDoc, payload: TCreateArtistServicesPayloadType) => {
   const { category, name, durationMinutes, price, isActive, description } = payload
@@ -185,7 +186,13 @@ const togglePopular = async (user: IUserDoc, id: string) => {
 }
 
 const getAllArtistServices = async (query: TGetAllArtistServicesQueryParamsType) => {
-  const { isFeatured, isActive, isPopular, artist, category } = query
+  const { artist, category } = query
+  // $match does not cast, and the query arrives as "true" / "false" strings
+  const toBoolean = (value: unknown) =>
+    value === undefined ? undefined : String(value).trim().toLowerCase() === 'true'
+  const isFeatured = toBoolean(query.isFeatured)
+  const isActive = toBoolean(query.isActive)
+  const isPopular = toBoolean(query.isPopular)
   const {
     page = 1,
     limit = 10,
@@ -289,7 +296,7 @@ const getAllArtistServices = async (query: TGetAllArtistServicesQueryParamsType)
     pipeline.push({
       $match: {
         $or: artistServicesSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })

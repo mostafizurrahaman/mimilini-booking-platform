@@ -43,6 +43,7 @@ import {
 import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import mongoose from 'mongoose'
 import { isValidCoordinates } from '@app/libs'
+import { escapeRegex } from '@app/libs/escape-regex'
 
 // The only fields the public artist list may return. ID documents, ABN, coordinates,
 // penalty counters and the rest of the user record must never be added here.
@@ -1166,15 +1167,10 @@ const removeCertification = async (
 }
 
 const getAllArtistProfile = async (query: Partial<TGetAllArtistProfileQueryParamsType>) => {
-  const {
-    page = 1,
-    limit = 10,
-    searchTerm,
-    sortOrder = 'desc',
-    sortBy = 'createdAt',
-    fromDate,
-    toDate,
-  } = query
+  const { searchTerm, sortOrder = 'desc', sortBy = 'createdAt', fromDate, toDate } = query
+  // The query arrives as strings, and $limit only takes a number
+  const page = Math.max(1, Math.floor(Number(query.page)) || 1)
+  const limit = Math.max(1, Math.min(100, Math.floor(Number(query.limit)) || 10))
 
   const skip = (page - 1) * limit
   const pipeline: PipelineStage[] = []
@@ -1219,10 +1215,18 @@ const getAllArtistProfile = async (query: Partial<TGetAllArtistProfileQueryParam
   }
 
   if (searchTerm) {
+    // The profile itself has no name: it is on the joined user
+    const fields = [
+      ...artistProfileSearchableFields,
+      'userDetails.name',
+      'businessName',
+      'professionalTitle',
+      'professionalBio',
+    ]
     pipeline.push({
       $match: {
-        $or: artistProfileSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+        $or: fields.map((field) => ({
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })
@@ -1518,7 +1522,7 @@ const findAvailableArtists = async (query: IFindArtistsQuery) => {
   // 3.1 Search term filtering (artist name, business name, bio, service name, category name)
   const effectiveSearch = (searchTerm || '').toString().trim()
   if (effectiveSearch) {
-    const searchRegex = new RegExp(effectiveSearch, 'i')
+    const searchRegex = new RegExp(escapeRegex(effectiveSearch), 'i')
     pipeline.push({
       $match: {
         $or: [
@@ -1581,6 +1585,7 @@ const findAvailableArtists = async (query: IFindArtistsQuery) => {
     const isWorkingDayField = `availabilityDoc.weeklySchedule.${dayOfWeek}.isWorkingDay`
     const startOfDay = moment(date).startOf('day').toDate()
     const endOfDay = moment(date).endOf('day').toDate()
+    const dateOnly = moment(date).format('YYYY-MM-DD')
 
     pipeline.push(
       {
@@ -1603,16 +1608,8 @@ const findAvailableArtists = async (query: IFindArtistsQuery) => {
             {
               $match: {
                 $expr: {
-                  $and: [
-                    {
-                      $or: [
-                        { $eq: ['$user', '$$artistUserId'] },
-                        { $eq: ['$artist', '$$artistUserId'] },
-                      ],
-                    },
-                    { $gte: ['$date', startOfDay] },
-                    { $lte: ['$date', endOfDay] },
-                  ],
+                  // Blocked dates are stored as YYYY-MM-DD strings
+                  $and: [{ $eq: ['$user', '$$artistUserId'] }, { $eq: ['$date', dateOnly] }],
                 },
               },
             },
@@ -1838,16 +1835,49 @@ const findAvailableArtists = async (query: IFindArtistsQuery) => {
   // 7. Aggregation Pagination with $facet
   const skip = (pageNum - 1) * limitNum
 
-  pipeline.push({
-    $facet: {
-      data: [{ $skip: skip }, { $limit: limitNum }],
-      totalCount: [{ $count: 'total' }],
-    },
-  })
+  const onlyAvailableToday =
+    availableToday === true || availableToday === 'true' || rawSortBy === 'available_today'
 
-  const [facetResult] = await ArtistProfile.aggregate(pipeline)
-  const paginatedArtists = (facetResult?.data || []) as any[]
-  const total = facetResult?.totalCount?.[0]?.total || 0
+  // No date: the slot lookup then uses today in the artist's own timezone
+  const hasSlotToday = async (artist: any) => {
+    try {
+      const todaySlots = await availabilityServices.getArtistAvailableSlotsForDate(
+        artist.artistId?.toString?.() || artist.artistId,
+        undefined,
+        60
+      )
+      return (todaySlots?.availableSlotsCount || 0) > 0
+    } catch {
+      return false
+    }
+  }
+
+  let paginatedArtists: any[]
+  let total: number
+
+  if (onlyAvailableToday) {
+    // Availability is worked out in code, so filter every match before cutting the page
+    const matches = (await ArtistProfile.aggregate(pipeline)) as any[]
+    const available: any[] = []
+    for (let i = 0; i < matches.length; i += 10) {
+      const batch = matches.slice(i, i + 10)
+      const flags = await Promise.all(batch.map(hasSlotToday))
+      available.push(...batch.filter((_, index) => flags[index]))
+    }
+    total = available.length
+    paginatedArtists = available.slice(skip, skip + limitNum)
+  } else {
+    pipeline.push({
+      $facet: {
+        data: [{ $skip: skip }, { $limit: limitNum }],
+        totalCount: [{ $count: 'total' }],
+      },
+    })
+
+    const [facetResult] = await ArtistProfile.aggregate(pipeline)
+    paginatedArtists = (facetResult?.data || []) as any[]
+    total = facetResult?.totalCount?.[0]?.total || 0
+  }
 
   // 8. Enrich slots on paginated slice
   const enrichedData = await Promise.all(
@@ -1855,26 +1885,9 @@ const findAvailableArtists = async (query: IFindArtistsQuery) => {
       let isAvailable = true
       let availableSlots: string[] = []
       let matchedSlotTime: string | null = null
-      let isAvailableToday = false
 
       const artistUserId = artist.artistId?.toString?.() || artist.artistId
-
-      try {
-        const todaySlots = await availabilityServices.getArtistAvailableSlotsForDate(
-          artistUserId,
-          moment().format('YYYY-MM-DD'),
-          60
-        )
-        isAvailableToday = (todaySlots?.availableSlotsCount || 0) > 0
-      } catch {
-        isAvailableToday = false
-      }
-
-      if (availableToday === true || availableToday === 'true' || rawSortBy === 'available_today') {
-        if (!isAvailableToday) {
-          return null
-        }
-      }
+      const isAvailableToday = onlyAvailableToday || (await hasSlotToday(artist))
 
       if (date) {
         const duration = (artist.matchedService?.durationMinutes || 60) * guests
@@ -1921,10 +1934,8 @@ const findAvailableArtists = async (query: IFindArtistsQuery) => {
     })
   )
 
-  const filteredData = enrichedData.filter(Boolean) as typeof paginatedArtists
-
   return {
-    data: filteredData,
+    data: enrichedData,
     meta: {
       page: pageNum,
       limit: limitNum,
@@ -2316,12 +2327,14 @@ const getArtistDetails = async (
       hasSlots,
       isAvailable: hasSlots,
       isToday,
-      isSelected: i === 0,
+      isSelected: false,
     })
   }
 
-  // Selected date full slots calculation in memory
-  const selectedDay = weekDays.find((d) => d.hasSlots) || weekDays[0]
+  // A date the customer picked stays picked, even when full. Otherwise open on
+  // the first day with a free slot.
+  const selectedDay = queryDateStr ? weekDays[0] : weekDays.find((d) => d.hasSlots) || weekDays[0]
+  if (selectedDay) selectedDay.isSelected = true
   const selectedDateStr = selectedDay ? selectedDay.date : baseDate.format('YYYY-MM-DD')
   const selectedDayName = dayNameMapping[moment(selectedDateStr).day()] || 'monday'
   const selectedDaySchedule = weeklySchedule?.[selectedDayName]

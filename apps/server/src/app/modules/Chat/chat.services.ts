@@ -23,6 +23,7 @@ import { uploadMultipleFileToS3 } from 'packages/media-hub/src'
 import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import { logger } from '@app/libs/logger'
 import { assertBookingParticipant } from '@app/libs/booking-access'
+import { escapeRegex } from '@app/libs/escape-regex'
 import { notificationServices } from '../Notification/notification.services'
 
 const ACTIVE_BOOKING_STATUSES = [
@@ -73,6 +74,31 @@ const validateObjectId = (id: string, label = 'ID') => {
   if (!Types.ObjectId.isValid(id)) {
     throw new AppError(httpStatus.BAD_REQUEST, `Invalid ${label}`)
   }
+}
+
+const withoutContact = <T extends object>(person: T): T => {
+  const { email: _email, phone: _phone, ...rest } = person as T & Record<string, unknown>
+  return rest as T
+}
+
+/** Removes email and phone from the people inside a message or conversation payload. */
+export const stripContactDetails = (payload: Record<string, unknown>) => {
+  const safe = { ...payload }
+  for (const key of [
+    'sender',
+    'customer',
+    'artist',
+    'supportUser',
+    'assignedAdmin',
+    'otherParticipant',
+  ]) {
+    const person = safe[key]
+    // A bare ObjectId has nothing to strip and must stay an ObjectId
+    if (person && typeof person === 'object' && !(person instanceof Types.ObjectId)) {
+      safe[key] = withoutContact(person)
+    }
+  }
+  return safe
 }
 
 /**
@@ -605,8 +631,10 @@ const formatConversationForUser = async (
   const userMap = new Map<string, Record<string, unknown>>()
   for (const u of users) {
     const profile = artistProfiles.find((ap) => String(ap.user) === String(u._id))
+    // Only admins and the person themselves see email and phone
+    const canSeeContact = isAdminRole(user.role) || String(u._id) === userIdStr
     userMap.set(String(u._id), {
-      ...u,
+      ...(canSeeContact ? u : withoutContact(u)),
       businessName: profile?.businessName || null,
       isOnline: isUserOnline(u._id),
     })
@@ -832,21 +860,27 @@ const getMyConversations = async (
 
   if (query.searchTerm && query.searchTerm.trim()) {
     const term = query.searchTerm.trim()
-    const regex = new RegExp(term, 'i')
+    const regex = new RegExp(escapeRegex(term), 'i')
+
+    // Matching by email or phone would reveal them to the other participant
+    const userMatch = isAdminRole(user.role)
+      ? [{ name: regex }, { email: regex }, { phone: regex }]
+      : [{ name: regex }]
 
     const [matchingUsers, matchingProfiles] = await Promise.all([
       User.find({
-        $or: [{ name: regex }, { email: regex }, { phone: regex }],
+        $or: userMatch,
       })
         .select('_id')
         .lean(),
       ArtistProfile.find({ businessName: regex }).select('user').lean(),
     ])
 
+    // The caller is in every one of their chats, so matching themselves would return them all
     const matchedUserIds = [
       ...matchingUsers.map((u) => u._id),
       ...matchingProfiles.map((p) => p.user),
-    ]
+    ].filter((id) => String(id) !== String(userId))
 
     andConditions.push({
       $or: [
@@ -920,7 +954,12 @@ const getChatMessages = async (
     .select('_id name email profileImage role')
     .lean()
 
-  const senderMap = new Map(senders.map((s) => [String(s._id), s]))
+  const senderMap = new Map(
+    senders.map((s) => {
+      const canSeeContact = isAdminRole(user.role) || String(s._id) === String(user._id)
+      return [String(s._id), canSeeContact ? s : withoutContact(s)]
+    })
+  )
 
   const formattedMessages = slicedMessages.map((msg) => {
     const plain =
@@ -985,6 +1024,20 @@ const markChatAsRead = async (user: IUser, chatId: string) => {
   const now = new Date()
   let markedCount = 0
 
+  // An admin looking into a client/artist chat leaves no read receipt
+  if (chat.chatType === CHAT_TYPE.NORMAL && isAdminRole(user.role)) {
+    return {
+      chatId: chat._id,
+      chatType: chat.chatType,
+      readBy: userId,
+      readByRole: user.role,
+      readAt: now,
+      markedCount,
+      rawChat: chat,
+      isObserver: true,
+    }
+  }
+
   for (const msg of chat.messages) {
     const isFromOther =
       chat.chatType === CHAT_TYPE.SUPPORT && isAdminRole(user.role)
@@ -1026,6 +1079,7 @@ const markChatAsRead = async (user: IUser, chatId: string) => {
     readAt: now,
     markedCount,
     rawChat: chat,
+    isObserver: false,
   }
 }
 

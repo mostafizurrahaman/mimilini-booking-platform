@@ -1,4 +1,5 @@
 import { formatQuery } from '@app/libs'
+import { escapeRegex } from '@app/libs/escape-regex'
 import type {
   TGetAllUserQueryType,
   TGetUserOverviewQueryType,
@@ -75,7 +76,7 @@ const getAllUsers = async (user: IUser, query: TGetAllUserQueryType) => {
     pipeline.push({
       $match: {
         $or: userSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })
@@ -283,7 +284,18 @@ const getUserOverview = async (payload: TGetUserOverviewQueryType) => {
 
   const userStats = await User.aggregate(pipeline)
 
-  return userStats?.[0]
+  // $group returns nothing for a year without sign-ups
+  return (
+    userStats?.[0] ?? {
+      _id: null,
+      totalUsers: 0,
+      activeUsers: 0,
+      blockedUsers: 0,
+      pendingUsers: 0,
+      totalCustomers: 0,
+      totalArtists: 0,
+    }
+  )
 }
 
 // ?? Get verifications (Request)
@@ -341,7 +353,7 @@ const getVerificationsDocs = async (user: IUser, query: TGetVerificationsDocsQue
     pipeline.push({
       $match: {
         $or: userSearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })

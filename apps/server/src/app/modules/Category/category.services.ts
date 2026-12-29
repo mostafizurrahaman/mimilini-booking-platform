@@ -1,3 +1,4 @@
+import { escapeRegex } from '@app/libs/escape-regex'
 import {
   ArtistServices,
   BeautyPreferences,
@@ -86,7 +87,7 @@ const updateCategory = async (id: string, payload: TUpdateCategoryPayloadType) =
 }
 
 // 3. Get all categories:
-const getAllCategory = async (query: TGetAllCategoryQueryParamsType) => {
+const getAllCategory = async (query: TGetAllCategoryQueryParamsType, isAdmin = false) => {
   const { isActive, ...rest } = query
   const { page, limit, searchTerm, fromDate, toDate, skip, sortBy, sortOrder } = formatQuery(
     rest,
@@ -117,7 +118,7 @@ const getAllCategory = async (query: TGetAllCategoryQueryParamsType) => {
     pipeline.push({
       $match: {
         $or: categorySearchableFields.map((field) => ({
-          [field]: { $regex: searchTerm, $options: 'i' },
+          [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
         })),
       },
     })
@@ -140,11 +141,14 @@ const getAllCategory = async (query: TGetAllCategoryQueryParamsType) => {
     }
   )
 
+  // The list is public: who created a category is shown to admins only
   pipeline.push({
     $addFields: {
       createdById: '$userDetails._id',
-      createdByEmail: '$userDetails.email',
-      createdByName: '$userDetails.name',
+      ...(isAdmin && {
+        createdByEmail: '$userDetails.email',
+        createdByName: '$userDetails.name',
+      }),
     },
   })
 

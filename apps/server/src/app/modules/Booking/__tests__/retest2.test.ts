@@ -169,3 +169,49 @@ describe("another booking's credit cannot shrink a balance", () => {
     assert.deepStrictEqual(calls, ['issued', 'void'])
   })
 })
+
+describe('timeline text for an automatic cancellation', () => {
+  const view = async (title: string, description: string, role: 'customer' | 'artist') => {
+    // Saved exactly as the old code saved them
+    const rows = [
+      {
+        milestone: 'cancelled',
+        title,
+        description,
+        performedByRole: 'system',
+        customerDescription:
+          'Booking was cancelled because deposit was not paid within the 1-hour window',
+        artistDescription: 'Customer did not complete deposit payment within 1 hour',
+      },
+    ]
+    const chain: any = { sort: () => chain, populate: () => chain, lean: async () => rows }
+    mock.method(BookingHistory, 'find', () => chain)
+    const [item] = (await bookingServices.getBookingTimelineFromHistory(
+      { _id: 'booking1', customer: 'cust1', artist: 'artist1' },
+      { _id: role === 'customer' ? 'cust1' : 'artist1', role }
+    )) as any[]
+    return item.description
+  }
+
+  for (const [title, description] of [
+    ['Booking Cancelled', 'Remaining balance could not be charged after a retry'],
+    [
+      'Booking Cancelled (Balance Payment Timeout)',
+      'Booking was automatically cancelled due to non-payment of remaining 80% balance within the 2-hour rectification window.',
+    ],
+  ] as const) {
+    it(`blames the balance, not the deposit: ${title}`, async () => {
+      assert.match(await view(title, description, 'customer'), /remaining balance/)
+      assert.match(await view(title, description, 'artist'), /remaining balance/)
+    })
+  }
+
+  it('still blames the deposit when the deposit timed out', async () => {
+    const text = await view(
+      'Booking Auto-Cancelled (Payment Timeout)',
+      'Booking was automatically cancelled because initial deposit payment was not completed within 1 hour.',
+      'customer'
+    )
+    assert.match(text, /deposit was not paid/)
+  })
+})

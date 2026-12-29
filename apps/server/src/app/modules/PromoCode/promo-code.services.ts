@@ -1,3 +1,4 @@
+import { escapeRegex } from '@app/libs/escape-regex'
 import {
   AuthRoles,
   DISCOUNT_STATUS,
@@ -386,7 +387,7 @@ const getAllPromoCode = async (query: TGetAllPromoCodeQueryParamsType) => {
 
   if (searchTerm) {
     matchFilter.$or = promoCodeSearchableFields.map((field) => ({
-      [field]: { $regex: searchTerm, $options: 'i' },
+      [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
     }))
   }
 
@@ -481,7 +482,7 @@ const getMyPromoCodes = async (
 
   if (searchTerm) {
     matchFilter.$or = promoCodeSearchableFields.map((field) => ({
-      [field]: { $regex: searchTerm, $options: 'i' },
+      [field]: { $regex: escapeRegex(searchTerm), $options: 'i' },
     }))
   }
 

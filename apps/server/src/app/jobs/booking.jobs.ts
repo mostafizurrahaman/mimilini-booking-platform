@@ -9,7 +9,6 @@ import {
   PAYMENT_STAGE_STATUS,
   PAYMENT_STATUS,
   PAYMENT_TRANSACTION_TYPE,
-  PromoCodeUsage,
   WALLET_SOURCE,
 } from '@repo/db'
 import { logger } from '@app/libs/logger'
@@ -23,6 +22,7 @@ import { sendBookingReminderEmail } from '../modules/Booking/booking.emails'
 import { walletServices } from '../modules/Wallet/wallet.services'
 import { notificationServices } from '../modules/Notification/notification.services'
 import { round2 } from '../modules/Booking/booking.utils'
+import { releaseBookingPromo } from '../modules/PromoCode/promo-code.booking'
 import { processExpiredQuotes, processQuoteAdvanceReleases, releaseQuoteAdvance } from './quote.jobs'
 import { retryFailedQuoteBalances } from '../modules/Quote/quote.cancellation'
 import moment from 'moment-timezone'
@@ -417,6 +417,11 @@ export const processExpiredRectificationCancellations = async () => {
         { $set: { platformCreditIssued: refundCreditAmount } }
       )
 
+      // The client never got the service: the promo code can be used again
+      if (booking.initialPayment?.status === PAYMENT_STAGE_STATUS.CAPTURED) {
+        await releaseBookingPromo(booking, true)
+      }
+
       // The hosted invoice link must stop working once the slot is released
       await bookingServices.voidOrCreditNoteInvoice(booking.stripeInvoiceId, booking.bookingNumber)
       await bookingServices.voidOrCreditNoteInvoice(
@@ -543,9 +548,7 @@ export const processExpiredInitialPaymentBookings = async () => {
         })
       }
 
-      if (booking.promoCode) {
-        await PromoCodeUsage.deleteOne({ promoCode: booking.promoCode, user: booking.customer })
-      }
+      await releaseBookingPromo(booking, false)
 
       await bookingServices.recordBookingHistory({
         booking: booking._id,
@@ -698,18 +701,13 @@ export const processExpiredRequestedBookings = async () => {
       }
 
       // 2. Release PromoCode reservation if applied
-      if (booking.promoCode) {
-        try {
-          await PromoCodeUsage.deleteOne({
-            promoCode: booking.promoCode,
-            user: (booking.customer as any)._id || booking.customer,
-          })
-        } catch (promoErr) {
-          logger.warn(
-            `[Cron: Requested Booking Expiry] Failed to release promo code for ${booking.bookingNumber}:`,
-            promoErr
-          )
-        }
+      try {
+        await releaseBookingPromo(booking, false)
+      } catch (promoErr) {
+        logger.warn(
+          `[Cron: Requested Booking Expiry] Failed to release promo code for ${booking.bookingNumber}:`,
+          promoErr
+        )
       }
 
       // 3. Record booking history
@@ -782,6 +780,27 @@ export const processExpiredRescheduleRequests = async () => {
 
     for (const booking of pendingRescheduleBookings) {
       if (!booking.rescheduleRequest || booking.rescheduleRequest.status !== 'pending') {
+        continue
+      }
+
+      // Cancelled, completed and so on: close it quietly, nobody's appointment "remains in place"
+      const stillOpen: string[] = [
+        BOOKING_STATUS.REQUESTED,
+        BOOKING_STATUS.ACCEPTED,
+        BOOKING_STATUS.CONFIRMED,
+        BOOKING_STATUS.RESCHEDULED,
+      ]
+      if (!stillOpen.includes(booking.status)) {
+        await Booking.updateOne(
+          { _id: booking._id, 'rescheduleRequest.status': 'pending' },
+          {
+            $set: {
+              'rescheduleRequest.status': 'declined',
+              'rescheduleRequest.respondedAt': new Date(),
+              'rescheduleRequest.declineReason': 'Closed: the booking is no longer open',
+            },
+          }
+        )
         continue
       }
 
@@ -911,6 +930,26 @@ export const processPendingArtistPayouts = async () => {
 
     for (const bk of unsignedPayoutBookings) {
       const signTxnId = `TXN-${bk.bookingNumber}-SIGN-PAYOUT`
+      // A quote advance already sent on its own comes off. `releasedAt` alone is also set when
+      // the sign-off payout carries the advance; only the release job marks it captured.
+      const advanceSent =
+        bk.source === 'quote' && bk.advancePayment?.status === PAYMENT_STAGE_STATUS.CAPTURED
+          ? round2(Math.max(0, (bk.advancePayment.amount || 0) - (bk.stripeAdvanceFee || 0)))
+          : 0
+      const owed = round2(Math.max(0, (bk.artistNetPayout || 0) - advanceSent))
+      if (advanceSent > 0) {
+        // Lower a row queued earlier with the advance still in it
+        await PaymentTransaction.updateOne(
+          {
+            transactionId: signTxnId,
+            status: PAYMENT_STATUS.PENDING,
+            stripeTransferId: null,
+            artistNetShare: { $gt: owed },
+          },
+          { $set: { artistNetShare: owed } }
+        )
+      }
+      if (owed <= 0) continue
       await PaymentTransaction.findOneAndUpdate(
         { transactionId: signTxnId },
         {
@@ -928,7 +967,7 @@ export const processPendingArtistPayouts = async () => {
             marketplaceFee: bk.platformCommissionAmount || 0,
             marketplaceFeeGst: bk.platformCommissionGst || 0,
             stripeFeeBorne: bk.stripeBalanceFee || 0,
-            artistNetShare: bk.artistNetPayout,
+            artistNetShare: owed,
             failureReason: 'Professional payout transfer pending available balance',
           },
         },

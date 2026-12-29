@@ -3,9 +3,9 @@ import { requiredEmail, requiredString, optionalString, optionalNumber } from '@
 
 const createWaitlistSchema = z.object({
   body: z.object({
-    email: requiredEmail('Email'),
-    role: requiredString('Role'),
-    address: requiredString('Address'),
+    email: requiredEmail('Email').max(254, { error: 'Email is too long' }),
+    role: requiredString('Role').max(100, { error: 'Role cannot exceed 100 characters' }),
+    address: requiredString('Address').max(500, { error: 'Address cannot exceed 500 characters' }),
   }),
 })
 

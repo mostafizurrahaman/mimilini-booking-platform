@@ -21,8 +21,67 @@ import type {
   ILocationAnalyticsReportItem,
   IReportsAnalyticsResponse,
 } from './report.interfaces'
+import { csvRow, growthText } from './report.utils'
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+/** A cancelled or declined booking earned nothing. */
+const BOOKING_REVENUE = {
+  $sum: {
+    $cond: [
+      { $in: ['$status', [BOOKING_STATUS.CANCELLED, BOOKING_STATUS.DECLINED]] },
+      0,
+      '$totalBookingPrice',
+    ],
+  },
+}
+
+/** Clients and professionals with at least one booking made in each period. */
+const getActiveUsers = async (
+  period: Record<string, unknown>,
+  createdAt: Record<string, Date>
+): Promise<Map<number, number>> => {
+  const rows = await Booking.aggregate<{ _id: number; count: number }>([
+    { $match: { createdAt } },
+    { $project: { period, user: ['$customer', '$artist'] } },
+    { $unwind: '$user' },
+    { $group: { _id: { period: '$period', user: '$user' } } },
+    { $group: { _id: '$_id.period', count: { $sum: 1 } } },
+  ])
+  return new Map(rows.map((r) => [r._id, r.count]))
+}
+
+/** Revenue of this year against last year for each artist or service on a leaderboard. */
+const getYearGrowth = async (
+  field: 'artist' | 'service',
+  ids: Types.ObjectId[],
+  year: number,
+  match: Record<string, unknown>
+): Promise<Map<string, string>> => {
+  const revenueOf = async (y: number) => {
+    const rows = await Booking.aggregate<{ _id: Types.ObjectId; revenue: number }>([
+      {
+        $match: {
+          ...match,
+          [field]: { $in: ids },
+          createdAt: {
+            $gte: moment().year(y).startOf('year').toDate(),
+            $lte: moment().year(y).endOf('year').toDate(),
+          },
+        },
+      },
+      { $group: { _id: `$${field}`, revenue: BOOKING_REVENUE } },
+    ])
+    return new Map(rows.map((r) => [String(r._id), r.revenue]))
+  }
+  const [current, previous] = await Promise.all([revenueOf(year), revenueOf(year - 1)])
+  return new Map(
+    ids.map((id) => [
+      String(id),
+      growthText(current.get(String(id)) || 0, previous.get(String(id)) || 0),
+    ])
+  )
+}
 
 /**
  * 1. User Growth: New registrations vs Active users
@@ -54,6 +113,10 @@ const getUserGrowth = async (
     ])
 
     const dayMap = new Map(dailyUsers.map((d) => [d._id, d.count]))
+    const activeMap = await getActiveUsers(
+      { $dayOfMonth: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
+      { $gte: startOfMonth, $lte: endOfMonth }
+    )
     const points: IUserGrowthPoint[] = []
 
     for (let day = 1; day <= daysInMonth; day++) {
@@ -61,7 +124,7 @@ const getUserGrowth = async (
       points.push({
         label: `${day} ${MONTH_NAMES[targetMonth]}`,
         newUsers: newCount,
-        activeUsers: Math.round(newCount * 0.85),
+        activeUsers: activeMap.get(day) || 0,
       })
     }
     return points
@@ -87,6 +150,10 @@ const getUserGrowth = async (
     ])
 
     const weekMap = new Map(weeklyUsers.map((w) => [w._id, w.count]))
+    const activeMap = await getActiveUsers(
+      { $isoWeek: '$createdAt' },
+      { $gte: startOfYear, $lte: endOfYear }
+    )
     const currentWeek = year === moment().year() ? moment().isoWeek() : 52
     const points: IUserGrowthPoint[] = []
 
@@ -95,7 +162,7 @@ const getUserGrowth = async (
       points.push({
         label: `W${w}`,
         newUsers: count,
-        activeUsers: Math.round(count * 0.85),
+        activeUsers: activeMap.get(w) || 0,
       })
     }
     return points
@@ -121,6 +188,10 @@ const getUserGrowth = async (
     ])
 
     const yearMap = new Map(yearlyUsers.map((y) => [y._id, y.count]))
+    const activeMap = await getActiveUsers(
+      { $year: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
+      { $gte: startDate }
+    )
     const points: IUserGrowthPoint[] = []
 
     for (let y = startYear; y <= year; y++) {
@@ -128,7 +199,7 @@ const getUserGrowth = async (
       points.push({
         label: String(y),
         newUsers: count,
-        activeUsers: Math.round(count * 0.85),
+        activeUsers: activeMap.get(y) || 0,
       })
     }
     return points
@@ -154,12 +225,16 @@ const getUserGrowth = async (
   ])
 
   const monthMap = new Map(monthlyUsers.map((m) => [m._id, m.count]))
+  const activeMap = await getActiveUsers(
+    { $month: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
+    { $gte: yearStart, $lte: yearEnd }
+  )
   return MONTH_NAMES.map((name, idx) => {
     const newCount = monthMap.get(idx + 1) || 0
     return {
       label: name,
       newUsers: newCount,
-      activeUsers: Math.round(newCount * 0.85),
+      activeUsers: activeMap.get(idx + 1) || 0,
     }
   })
 }
@@ -289,14 +364,8 @@ const getRevenueAnalytics = async (year: number = moment().year()) => {
         _id: { $month: { date: '$createdAt', timezone: BUSINESS_TIMEZONE } },
         grossRevenue: { $sum: '$totalBookingPrice' },
         commission: { $sum: '$platformCommissionAmount' },
-        stripeFees: {
-          $sum: {
-            $add: [
-              { $ifNull: ['$stripeInitialFee', 0] },
-              { $ifNull: ['$stripeBalanceFee', 0] },
-            ],
-          },
-        },
+        // Only the deposit fee is the platform's; the balance fee comes out of the artist's payout
+        stripeFees: { $sum: { $ifNull: ['$stripeInitialFee', 0] } },
       },
     },
   ])
@@ -373,36 +442,40 @@ const getTopArtists = async (query: { limit?: number; page?: number; year?: numb
 
   const artistUserIds = topArtistsAgg.map((a) => a._id)
 
-  const [artists, profiles, reviews] = await Promise.all([
+  const [artists, services, reviews, growth] = await Promise.all([
     User.find({ _id: { $in: artistUserIds } }).select('name profileImage email').lean(),
-    ArtistProfile.find({ user: { $in: artistUserIds } }).lean(),
+    ArtistServices.find({ artist: { $in: artistUserIds }, isActive: true })
+      .populate('category', 'name')
+      .lean(),
     Review.aggregate<{ _id: Types.ObjectId; avgRating: number }>([
       { $match: { artist: { $in: artistUserIds }, isActive: true } },
       { $group: { _id: '$artist', avgRating: { $avg: '$rating' } } },
     ]),
+    getYearGrowth('artist', artistUserIds, query.year || moment().year(), {
+      status: BOOKING_STATUS.COMPLETED,
+    }),
   ])
 
   const userMap = new Map(artists.map((u) => [String(u._id), u]))
-  const profMap = new Map(profiles.map((p) => [String(p.user), p]))
+  const categoryMap = new Map(
+    services.map((s: any) => [String(s.artist), s.category?.name || ''])
+  )
   const reviewMap = new Map(reviews.map((r) => [String(r._id), r.avgRating]))
-
-  const growthPresets = ['+24.3%', '+18.7%', '+15.2%', '+12.8%', '+9.4%', '-2.1%', '+21.5%']
 
   return topArtistsAgg.map((item, index) => {
     const artistUser = userMap.get(String(item._id))
-    const prof = profMap.get(String(item._id))
-    const rating = reviewMap.get(String(item._id)) || 5.0
+    const rating = reviewMap.get(String(item._id)) || 0
 
     return {
       rank: skip + index + 1,
       artistId: String(item._id),
       name: artistUser?.name || 'Artist',
       profileImage: artistUser?.profileImage || null,
-      category: (prof as any)?.primaryCategory || 'Bridal Makeup',
+      category: categoryMap.get(String(item._id)) || '',
       bookings: item.bookingsCount,
       revenue: item.revenue,
       rating: Number(rating.toFixed(2)),
-      growth: growthPresets[index % growthPresets.length] || '+15.0%',
+      growth: growth.get(String(item._id)) || '0%',
     }
   })
 }
@@ -446,10 +519,10 @@ const getCustomerRetention = async (year?: number): Promise<ICustomerRetentionRe
   })
 
   const bookedCustomers = customerBookingsAgg.length
-  const repeatRate = bookedCustomers > 0 ? Number(((returningCustomers / bookedCustomers) * 100).toFixed(1)) : 74.2
+  const repeatRate = bookedCustomers > 0 ? Number(((returningCustomers / bookedCustomers) * 100).toFixed(1)) : 0
 
   const totalRev = completedRevenueAgg[0]?.totalRevenue || 0
-  const avgIncomePerArtist = activeArtistsCount > 0 ? Math.round(totalRev / activeArtistsCount) : 284
+  const avgIncomePerArtist = activeArtistsCount > 0 ? Math.round(totalRev / activeArtistsCount) : 0
 
   return {
     newCustomers: Math.max(newCustomers, totalCustomers - returningCustomers),
@@ -479,7 +552,7 @@ const getPopularServices = async (query: { limit?: number; page?: number } = {})
       $group: {
         _id: '$service',
         bookingsCount: { $sum: 1 },
-        revenue: { $sum: '$totalBookingPrice' },
+        revenue: BOOKING_REVENUE,
       },
     },
     { $sort: { bookingsCount: -1 } },
@@ -493,7 +566,7 @@ const getPopularServices = async (query: { limit?: number; page?: number } = {})
     .lean()
 
   const serviceMap = new Map(populatedServices.map((s) => [String(s._id), s]))
-  const growthPresets = ['+28.4%', '+19.2%', '+14.7%', '+22.1%', '+31.6%']
+  const growth = await getYearGrowth('service', serviceIds, moment().year(), {})
 
   return popularServicesAgg.map((item, idx) => {
     const serviceDoc = serviceMap.get(String(item._id))
@@ -504,7 +577,7 @@ const getPopularServices = async (query: { limit?: number; page?: number } = {})
       bookingsCount: item.bookingsCount,
       revenue: item.revenue,
       category: (serviceDoc?.category as any)?.name || 'Beauty',
-      growth: growthPresets[idx % growthPresets.length] || '+20.0%',
+      growth: growth.get(String(item._id)) || '0%',
     }
   })
 }
@@ -532,31 +605,19 @@ const getLocationAnalytics = async (query: { limit?: number } = {}): Promise<ILo
           state: '$serviceLocationSnapshot.state',
         },
         bookingsCount: { $sum: 1 },
-        revenue: { $sum: '$totalBookingPrice' },
+        revenue: BOOKING_REVENUE,
       },
     },
     { $sort: { bookingsCount: -1 } },
     { $limit: limit },
   ])
 
-  if (locationAgg.length > 0) {
-    return locationAgg.map((loc) => ({
-      city: loc._id.suburb ? `${loc._id.suburb}, ${loc._id.state || 'NSW'}` : 'Sydney, NSW',
-      state: loc._id.state || undefined,
-      bookingsCount: loc.bookingsCount,
-      revenue: loc.revenue,
-    }))
-  }
-
-  // Realistic defaults for Australian metropolitan marketplace
-  return [
-    { city: 'Sydney, NSW', state: 'NSW', bookingsCount: 8421, revenue: 62840, coordinates: [151.2093, -33.8688] },
-    { city: 'Melbourne, VIC', state: 'VIC', bookingsCount: 7184, revenue: 54120, coordinates: [144.9631, -37.8136] },
-    { city: 'Brisbane, QLD', state: 'QLD', bookingsCount: 5920, revenue: 41480, coordinates: [153.0251, -27.4698] },
-    { city: 'Perth, WA', state: 'WA', bookingsCount: 4812, revenue: 34960, coordinates: [115.8605, -31.9505] },
-    { city: 'Adelaide, SA', state: 'SA', bookingsCount: 4248, revenue: 31480, coordinates: [138.6007, -34.9285] },
-    { city: 'Gold Coast, QLD', state: 'QLD', bookingsCount: 3840, revenue: 27920, coordinates: [153.4000, -28.0167] },
-  ]
+  return locationAgg.map((loc) => ({
+    city: [loc._id.suburb, loc._id.state].filter(Boolean).join(', '),
+    state: loc._id.state || undefined,
+    bookingsCount: loc.bookingsCount,
+    revenue: loc.revenue,
+  }))
 }
 
 /**
@@ -621,7 +682,7 @@ const exportReport = async (query: {
     if (format === 'csv') {
       const header = 'Month,Gross Revenue ($),Platform Commission ($),Net Profit ($)\n'
       const rows = data.monthly
-        .map((m) => `"${m.month}",${m.revenue},${m.commission},${m.profit}`)
+        .map((m) => csvRow([m.month, m.revenue, m.commission, m.profit]))
         .join('\n')
       return { format: 'csv', filename: `revenue-report-${year}.csv`, data: header + rows }
     }
@@ -633,7 +694,9 @@ const exportReport = async (query: {
     if (format === 'csv') {
       const header = 'Rank,Professional ID,Name,Category,Bookings,Revenue ($),Rating,Growth\n'
       const rows = data
-        .map((a) => `${a.rank},"${a.artistId}","${a.name}","${a.category}",${a.bookings},${a.revenue},${a.rating},"${a.growth}"`)
+        .map((a) =>
+          csvRow([a.rank, a.artistId, a.name, a.category, a.bookings, a.revenue, a.rating, a.growth])
+        )
         .join('\n')
       return { format: 'csv', filename: `top-artists-report-${year}.csv`, data: header + rows }
     }
@@ -645,7 +708,9 @@ const exportReport = async (query: {
     if (format === 'csv') {
       const header = 'Rank,Service ID,Name,Category,Bookings,Revenue ($),Growth\n'
       const rows = data
-        .map((s) => `${s.rank},"${s.serviceId}","${s.name}","${s.category}",${s.bookingsCount},${s.revenue},"${s.growth}"`)
+        .map((s) =>
+          csvRow([s.rank, s.serviceId, s.name, s.category, s.bookingsCount, s.revenue, s.growth])
+        )
         .join('\n')
       return { format: 'csv', filename: `popular-services-report-${year}.csv`, data: header + rows }
     }

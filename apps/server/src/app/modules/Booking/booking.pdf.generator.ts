@@ -1,4 +1,4 @@
-import { isBookingPaidInFull } from './booking.utils'
+import { isBookingPaidInFull, round2 } from './booking.utils'
 import PDFDocument from 'pdfkit'
 import { uploadBufferToS3 } from 'packages/media-hub/src'
 import { Booking, ArtistProfile } from '@repo/db'
@@ -908,9 +908,26 @@ export const generateAndSaveCreditNotePdf = async (bookingId: string, reason?: s
 
     if (!booking) return null
 
+    // Charged includes money since marked refunded: it was never "uncaptured"
+    const wasCharged = (stage: any) => stage?.status === 'captured' || stage?.status === 'refunded'
+    const isBalanceCharged = wasCharged(booking.balancePayment)
+    // A late cancel of a fully paid booking splits the balance and keeps the applied credit
+    const isLateSplit = Boolean(booking.depositForfeited) && isBalanceCharged
+    const creditRestored = isLateSplit ? 0 : booking.platformCreditApplied || 0
+    const walletRefund = round2((booking.platformCreditIssued || 0) + creditRestored)
+    const stageRefunded = [booking.initialPayment, booking.balancePayment].some(
+      (stage) => stage?.status === 'refunded' && (stage.amount || 0) > 0
+    )
+    // No credit note when nothing goes back: verified no-show, unpaid or forfeited booking
+    if (
+      booking.status === 'no_show' ||
+      !wasCharged(booking.initialPayment) ||
+      (walletRefund <= 0 && !stageRefunded)
+    ) {
+      return null
+    }
+
     const creditNoteNumber = booking.creditNoteId || `CN-${booking.bookingNumber}`
-    const isBalancePaid = booking.balancePayment?.status === 'captured'
-    const isInitialPaid = booking.initialPayment?.status === 'captured'
 
     const creditNoteUrl = await generateAndUploadCreditNotePdf({
       creditNoteNumber,
@@ -937,9 +954,9 @@ export const generateAndSaveCreditNotePdf = async (bookingId: string, reason?: s
           : []),
       ],
       totalAdjustment: booking.totalBookingPrice,
-      walletRefundAmount: booking.platformCreditIssued || 0,
+      walletRefundAmount: walletRefund,
       cardRefundAmount: 0,
-      voidedAmount: isBalancePaid ? 0 : booking.balancePayment?.amount || 0,
+      voidedAmount: isBalanceCharged ? 0 : booking.balancePayment?.amount || 0,
     })
 
     if (creditNoteUrl) {

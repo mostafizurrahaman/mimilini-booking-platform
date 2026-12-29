@@ -1,4 +1,5 @@
 import { notificationServices } from '../Notification/notification.services'
+import { disconnectUserSockets } from '../Chat/chat.socket'
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import crypto from 'crypto'
 import {
@@ -53,6 +54,10 @@ import { AWS_FOLDER_NAMES } from '@app/libs/files_folder'
 import { getNewOtp } from '@app/libs/get-new-otp'
 import { logger } from '@app/libs/logger'
 import { stripe } from '@app/libs/stripe'
+
+/** A mail failure is logged, never thrown: an unhandled rejection stops the server. */
+const sendEmailSafely = (params: Parameters<typeof sendEmail>[0]) =>
+  sendEmail(params).catch((error) => logger.error(`Failed to send "${params.subject}" email`, error))
 
 /** Overwrites an unverified signup with what was just submitted. */
 const replacePendingSignup = async (
@@ -132,7 +137,7 @@ const signUp = async (payload: ISignUpSchemaType, profileImage: TMulterFile) => 
           })
         )
 
-        sendEmail({
+        void sendEmailSafely({
           to: existingUser.email,
           html: htmlTemplate.html,
           subject: 'Your OTP for Account Verification',
@@ -224,7 +229,7 @@ const signUp = async (payload: ISignUpSchemaType, profileImage: TMulterFile) => 
     await mongoSession.commitTransaction()
 
     // 7. Send OTP with rendered template
-    await sendEmail({
+    await sendEmailSafely({
       to: newUser.email,
       html: htmlTemplate.html,
       subject: 'Your OTP for Account Verification',
@@ -243,13 +248,18 @@ const signUp = async (payload: ISignUpSchemaType, profileImage: TMulterFile) => 
       updatedAt: newUser?.updatedAt,
     }
   } catch (error: any) {
-    await mongoSession.abortTransaction()
+    // Once committed the account exists, so there is nothing to roll back or delete
+    if (mongoSession.inTransaction()) {
+      await mongoSession.abortTransaction()
 
-    if (profileImageUrl) {
-      await deleteSingleFileFromS3(profileImageUrl)
+      if (profileImageUrl) {
+        await deleteSingleFileFromS3(profileImageUrl).catch((cleanupError) =>
+          logger.warn('Failed to delete signup image', cleanupError)
+        )
+      }
     }
 
-    throw new error()
+    throw error
   } finally {
     mongoSession.endSession()
   }
@@ -302,7 +312,7 @@ const resendSignupOTP = async (payload: IResendSignupType) => {
   )
 
   // 4. Send OTP with rendered template
-  sendEmail({
+  void sendEmailSafely({
     to: user.email,
     html: htmlTemplate.html,
     subject: 'Your New OTP for Account Verification',
@@ -696,7 +706,7 @@ const forgotPassword = async (payload: IForgotPasswordType) => {
   )
 
   // 6. Send OTP with rendered template
-  sendEmail({
+  void sendEmailSafely({
     to: user.email,
     html: htmlTemplate.html,
     subject: 'OTP for reset password!',
@@ -805,7 +815,7 @@ const resendOTP = async (payload: IResendSignupType) => {
   )
 
   // 4. Send OTP with rendered template
-  sendEmail({
+  void sendEmailSafely({
     to: user.email,
     html: htmlTemplate.html,
     subject: 'OTP for reset password!',
@@ -870,6 +880,7 @@ const resetPassword = async (resetToken: string, payload: IResetPasswordOtpType)
 
   // Revoke all active refresh tokens on password reset
   await RefreshToken.updateMany({ user: user._id, revokedAt: null }, { revokedAt: new Date() })
+  disconnectUserSockets(user._id)
 
   return
 }
@@ -910,6 +921,7 @@ const changedPassword = async (userInfo: IUser, payload: IChangedPasswordType) =
 
   // Revoke all active refresh tokens on password change
   await RefreshToken.updateMany({ user: user._id, revokedAt: null }, { revokedAt: new Date() })
+  disconnectUserSockets(user._id)
 }
 
 // 10. Get me :
@@ -1096,6 +1108,11 @@ const getMe = async (user: IUser) => {
         },
       }
     )
+  }
+
+  // Admin roles have no projection above, so secrets have to be removed explicitly
+  if (user.role !== AuthRoles.ARTIST && user.role !== AuthRoles.CUSTOMER) {
+    pipeline.push({ $project: { passwordHash: 0, twoFactorSecret: 0, twoFactorBackupCodes: 0 } })
   }
 
   const profile = await User.aggregate(pipeline)
@@ -1287,6 +1304,10 @@ const updateUserStatusIntoDB = async (
     validateBeforeSave: true,
   })
 
+  if (status === AuthStatus.BLOCKED || status === AuthStatus.DELETED) {
+    disconnectUserSockets(targetUser._id)
+  }
+
   return null
 }
 
@@ -1339,7 +1360,8 @@ const refreshToken = async (token: string) => {
     throw new AppError(httpStatus.UNAUTHORIZED, 'Your account has not been verified.')
   }
 
-  if (user.status !== AuthStatus.ACTIVE) {
+  // Suspended users stay signed in so they can settle the penalty (auth() limits their routes)
+  if (user.status !== AuthStatus.ACTIVE && user.status !== AuthStatus.SUSPENDED) {
     throw new AppError(
       httpStatus.UNAUTHORIZED,
       `Your account is currently ${user.status.toLowerCase()}.`
@@ -1477,6 +1499,7 @@ const deleteAccount = async (userInfo: IUser, payload: IDeleteAccountType) => {
   // Kill all sessions and stop push notifications.
   await RefreshToken.updateMany({ user: user._id, revokedAt: null }, { revokedAt: new Date() })
   await notificationServices.removeFcmToken(user._id as any)
+  disconnectUserSockets(user._id)
 
   return { success: true }
 }

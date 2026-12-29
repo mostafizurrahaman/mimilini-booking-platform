@@ -129,8 +129,17 @@ export const calculateBookingBreakdown = (
   // 6. Platform Facilitation Commission & GST on Commission
   // Commission is charged strictly on servicePrice (Core Service Value).
   // Travel Fee and Parking Fee are 100% direct cost pass-through reimbursements to the artist.
-  const platformCommissionAmount = round2(servicePrice * (platformCommissionPercent / 100))
-  const platformCommissionGst = round2(platformCommissionAmount * (gstPercent / 100))
+  let platformCommissionAmount = round2(servicePrice * (platformCommissionPercent / 100))
+  let platformCommissionGst = round2(platformCommissionAmount * (gstPercent / 100))
+
+  // A professional's own code comes out of their payout; an admin offer is platform funded.
+  const artistDiscount = promo?.isAdminOffer === false ? discountAmount : 0
+  // The platform cannot take more commission than such a booking brings in
+  const collectible = round2(subtotal - artistDiscount)
+  if (artistDiscount > 0 && round2(platformCommissionAmount + platformCommissionGst) > collectible) {
+    platformCommissionAmount = round2(collectible / (1 + gstPercent / 100))
+    platformCommissionGst = round2(collectible - platformCommissionAmount)
+  }
   const totalPlatformEarnings = round2(platformCommissionAmount + platformCommissionGst)
 
   // 7. Stripe Processing Fees (Australia: 1.65% + $0.30 AUD)
@@ -146,8 +155,10 @@ export const calculateBookingBreakdown = (
 
   // 8. Artist Net Payout
   // Artist Gross = subtotal (gross + service GST)
-  // Deductions = platform total earnings + stripe balance fee
-  const artistNetPayout = round2(Math.max(0, subtotal - totalPlatformEarnings - stripeBalanceFee))
+  // Deductions = own promo discount + platform total earnings + stripe balance fee
+  const artistNetPayout = round2(
+    Math.max(0, subtotal - artistDiscount - totalPlatformEarnings - stripeBalanceFee)
+  )
 
   return {
     servicePrice,
@@ -171,6 +182,39 @@ export const calculateBookingBreakdown = (
     stripeBalanceFee,
     artistNetPayout,
   }
+}
+
+/**
+ * How much of a saved booking's discount came out of the professional's payout, read back
+ * from the stored amounts (0 for admin offers and for bookings made before this rule).
+ */
+export const artistFundedDiscount = (booking: any): number => {
+  if (!(booking.discountAmount > 0)) return 0
+  const payoutWithoutIt = round2(
+    (booking.grossAmount || 0) +
+      (booking.gstAmount || 0) -
+      (booking.platformCommissionAmount || 0) -
+      (booking.platformCommissionGst || 0) -
+      (booking.stripeBalanceFee || 0)
+  )
+  const gap = round2(payoutWithoutIt - (booking.artistNetPayout || 0))
+  return gap > 0.01 ? Math.min(booking.discountAmount, gap) : 0
+}
+
+/** Admin internal notes never leave the server for anyone but an admin. */
+export const hideAdminNotes = <T>(data: T, role?: string): T => {
+  if (data == null || role === 'admin' || role === 'super_admin') return data
+  return JSON.parse(
+    JSON.stringify(data, (key, value) => (key === 'adminNotes' ? undefined : value))
+  )
+}
+
+/** A reschedule nobody answered dies with the booking. */
+export const closePendingReschedule = (booking: any) => {
+  if (booking.rescheduleRequest?.status !== 'pending') return
+  booking.rescheduleRequest.status = 'declined'
+  booking.rescheduleRequest.respondedAt = new Date()
+  booking.rescheduleRequest.declineReason = 'Closed: the booking is no longer open'
 }
 
 /**

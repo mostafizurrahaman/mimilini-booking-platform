@@ -4,6 +4,7 @@ import { categoryControllers } from './category.controllers'
 import { categoryValidations } from './category.validations'
 import { AuthRoles } from 'packages/db/src'
 import { auth } from '@app/middlewares/auth'
+import { optionalAuth } from '../ArtistProfile/artist-profile.optional-auth'
 
 const router: Router = express.Router()
 
@@ -23,7 +24,7 @@ router.patch(
 
 router.get(
   '/all',
-  // auth(),
+  optionalAuth,
   validateRequest(categoryValidations.getAllCategorySchema),
   categoryControllers.getAllCategory
 )
