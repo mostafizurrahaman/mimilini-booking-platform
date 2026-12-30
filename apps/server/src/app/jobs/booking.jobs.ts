@@ -102,6 +102,7 @@ export const process24HourBalancePayments = async () => {
 
       if (!booking.stripePaymentMethodId) {
         booking.balancePayment.status = PAYMENT_STAGE_STATUS.FAILED
+        booking.balancePayment.paidAt = null
         booking.balancePayment.rectificationDeadline = moment().add(2, 'hours').toDate()
         await booking.save()
 
@@ -271,6 +272,7 @@ export const process24HourBalancePayments = async () => {
           continue
         }
         booking.balancePayment.status = PAYMENT_STAGE_STATUS.FAILED
+        booking.balancePayment.paidAt = null
         booking.balancePayment.rectificationDeadline = moment().add(2, 'hours').toDate()
         await booking.save()
 
@@ -994,6 +996,9 @@ export const processPendingArtistPayouts = async () => {
       if (activePayoutRetryLocks.has(txn.transactionId)) continue
       const amountCents = Math.round(txn.artistNetShare * 100)
       if (availableAudCents < amountCents) {
+        logger.info(
+          `[Cron: Pending Artist Payouts] ${txn.transactionId} waiting: needs $${txn.artistNetShare} AUD, $${availableAudCents / 100} AUD available`
+        )
         continue
       }
 
@@ -1104,29 +1109,6 @@ export const processUpcomingBookingReminders = async () => {
 }
 
 /**
- * Schedule a job to run every day at 09:00 AM server time
- */
-const scheduleDailyAt9AM = (task: () => Promise<void>) => {
-  const scheduleNextRun = () => {
-    const now = moment()
-    let next9AM = moment().set({ hour: 9, minute: 0, second: 0, millisecond: 0 })
-    if (now.isSameOrAfter(next9AM)) {
-      next9AM = next9AM.add(1, 'day')
-    }
-    const msUntilNext9AM = next9AM.diff(now)
-
-    const timer = setTimeout(async () => {
-      await task()
-      scheduleNextRun()
-    }, msUntilNext9AM)
-
-    if (timer.unref) timer.unref()
-  }
-
-  scheduleNextRun()
-}
-
-/**
  * Initialize background automation timers
  */
 export const startBookingCronJobs = () => {
@@ -1164,8 +1146,9 @@ export const startBookingCronJobs = () => {
     2 * 60 * 1000
   )
 
-  // Run pending artist payout retry every day at 09:00 AM
-  scheduleDailyAt9AM(processPendingArtistPayouts)
+  // Retry pending artist payouts immediately and then every 10 minutes
+  processPendingArtistPayouts()
+  const payoutRetryInterval = setInterval(processPendingArtistPayouts, 10 * 60 * 1000)
 
   // Run upcoming booking reminder email check immediately and then every 15 minutes
   processUpcomingBookingReminders()
@@ -1186,4 +1169,5 @@ export const startBookingCronJobs = () => {
   if (requestedExpiryInterval.unref) requestedExpiryInterval.unref()
   if (rescheduleExpiryInterval.unref) rescheduleExpiryInterval.unref()
   if (reminderInterval.unref) reminderInterval.unref()
+  if (payoutRetryInterval.unref) payoutRetryInterval.unref()
 }

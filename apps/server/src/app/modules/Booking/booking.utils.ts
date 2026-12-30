@@ -305,6 +305,33 @@ export const calculateLateCancelSplit = (booking: {
 }
 
 /**
+ * What would reach the client's wallet if they cancelled late (the cancel rules in one number,
+ * so the app does not need the professional's payout). Undefined when there is nothing to cancel.
+ */
+export const lateCancellationCredit = (booking: any): number | undefined => {
+  if (!['requested', 'accepted', 'confirmed', 'rescheduled'].includes(booking.status)) return
+  if (booking.initialPayment?.status !== 'captured') return
+  const restored = booking.platformCreditApplied || 0
+
+  if (booking.source === 'quote') {
+    const balance = booking.balancePayment
+    const { customerCredit } = calculateQuoteCancellation({
+      by: 'customer',
+      isLate: true,
+      depositPaid: booking.initialPayment.amount || 0,
+      balancePaid: balance?.status === 'captured' ? balance.amount || 0 : 0,
+      depositFee: booking.stripeInitialFee || 0,
+      balanceFee: booking.stripeBalanceFee || 0,
+      advanceAmount: booking.advancePayment?.amount || 0,
+    })
+    return round2(customerCredit + restored)
+  }
+
+  const split = calculateLateCancelSplit(booking)
+  return split.isFullyPaid ? split.customerCredit : restored
+}
+
+/**
  * A tiny card part leaves a zero balance that counts as 'captured' before anything is charged,
  * so the deposit must have gone through too (or there was nothing left to pay by card).
  */
