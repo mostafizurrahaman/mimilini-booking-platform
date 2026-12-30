@@ -64,6 +64,7 @@ import {
   calculateBookingBreakdown,
   cancelledArtistPayout,
   calculateLateCancelSplit,
+  lateCancellationCredit,
   calculateArtistCancellationPenalty,
   calculateDistanceKm,
   round2,
@@ -1299,12 +1300,15 @@ const assertNoPaymentInProgress = async (booking: any) => {
     ? PAYMENT_STAGE_STATUS.CAPTURED
     : PAYMENT_STAGE_STATUS.PENDING
   if (paid) booking.balancePayment.stripePaymentIntentId = paid.id
+  else booking.balancePayment.paidAt = null
   await Booking.updateOne(
     { _id: booking._id },
     {
       $set: {
         'balancePayment.status': booking.balancePayment.status,
-        ...(paid ? { 'balancePayment.stripePaymentIntentId': paid.id } : {}),
+        ...(paid
+          ? { 'balancePayment.stripePaymentIntentId': paid.id }
+          : { 'balancePayment.paidAt': null }),
       },
     }
   )
@@ -2523,6 +2527,7 @@ const getMyBookings = async (
     return {
       ...b,
       ...getBookingTimes(b),
+      ...(user.role === 'artist' ? {} : { lateCancellationCredit: lateCancellationCredit(b) }),
       finalDisplayedPdfUrl: pdfInfo.finalDisplayedPdfUrl,
       finalDisplayedPdfType: pdfInfo.pdfType,
       finalDisplayedPdfLabel: pdfInfo.label,
@@ -2647,6 +2652,7 @@ const getBookingById = async (user: IUser, bookingId: string) => {
     bookingObj.artist.reviewsCount = reviewsCount
   }
   bookingObj.review = bookingReview || null
+  if (isCustomer || isAdmin) bookingObj.lateCancellationCredit = lateCancellationCredit(booking)
   bookingObj.timeline = await getBookingTimelineFromHistory(booking, user)
 
   const pdfInfo = resolveFinalDisplayedPdfUrl(bookingObj, user.role, user._id)
@@ -2972,7 +2978,7 @@ const payBalanceUnlocked = async (user: IUser, bookingId: string, paymentMethodI
     if (statusBeforeAttempt !== PAYMENT_STAGE_STATUS.FAILED && moment().isBefore(balanceDueAt)) {
       await Booking.updateOne(
         { _id: booking._id, 'balancePayment.status': PAYMENT_STAGE_STATUS.PROCESSING },
-        { $set: { 'balancePayment.status': statusBeforeAttempt } }
+        { $set: { 'balancePayment.status': statusBeforeAttempt, 'balancePayment.paidAt': null } }
       )
       throw new AppError(
         httpStatus.PAYMENT_REQUIRED,
@@ -2980,6 +2986,7 @@ const payBalanceUnlocked = async (user: IUser, bookingId: string, paymentMethodI
       )
     }
     booking.balancePayment.status = PAYMENT_STAGE_STATUS.FAILED
+    booking.balancePayment.paidAt = null
     if (!booking.balancePayment.rectificationDeadline) {
       booking.balancePayment.rectificationDeadline = moment().add(2, 'hours').toDate()
     }
@@ -5981,6 +5988,7 @@ const reportCustomerNoShowUnlocked = async (
     // Not collected: hand it back so it can still be paid
     if ((booking.balancePayment.status as string) === PAYMENT_STAGE_STATUS.PROCESSING) {
       booking.balancePayment.status = PAYMENT_STAGE_STATUS.PENDING
+      booking.balancePayment.paidAt = null
     }
   }
 
@@ -6864,6 +6872,14 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
       ? 'pending'
       : undefined
 
+  const isAdminViewer = !viewer || viewerRole === 'admin' || viewerRole === 'super_admin'
+  // Contact details of the other party and of admins stay with admins
+  const publicActor = (actor: any) => {
+    if (isAdminViewer || !actor?.name) return actor
+    const { email: _email, ...rest } = actor
+    return rest
+  }
+
   return historyItems.map((item: any) => {
     const roleMsgs = getTimelineRoleMessages({
       milestone: item.milestone,
@@ -6954,6 +6970,7 @@ const getBookingTimelineFromHistory = async (booking: any, viewer?: any) => {
 
     return {
       ...item,
+      performedBy: publicActor(item.performedBy),
       title: displayTitle,
       description: displayDescription,
       customerTitle,

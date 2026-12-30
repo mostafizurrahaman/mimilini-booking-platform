@@ -43,8 +43,8 @@ const send = async ({ txnId, bookingId, amount, destination }: IArtistPayout) =>
         type: PAYOUT_TYPES[kind as keyof typeof PAYOUT_TYPES],
       },
     },
-    // Stripe replays a failed result for the same key, so the key changes every hour
-    { idempotencyKey: `${txnId}-${new Date().toISOString().slice(0, 13)}` }
+    // Stripe replays a failed result for the same key, so the key changes every 10 minutes
+    { idempotencyKey: `${txnId}-${new Date().toISOString().slice(0, 15)}` }
   )
 }
 

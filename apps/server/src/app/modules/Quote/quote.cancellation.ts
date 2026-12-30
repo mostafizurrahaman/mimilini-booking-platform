@@ -666,6 +666,7 @@ const retryOne = async (bookingId: string) => {
   const deposit = booking.initialPayment.amount || 0
   booking.status = BOOKING_STATUS.CANCELLED
   booking.balancePayment.status = PAYMENT_STAGE_STATUS.FAILED
+  booking.balancePayment.paidAt = null
   booking.cancelledByRole = 'system'
   booking.cancellationReason = reason
   booking.cancelledAt = new Date()

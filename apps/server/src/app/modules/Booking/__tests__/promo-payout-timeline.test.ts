@@ -24,6 +24,7 @@ import {
   artistFundedDiscount,
   calculateBookingBreakdown,
   hideAdminNotes,
+  lateCancellationCredit,
 } from '../booking.utils'
 import { generateAndSaveCreditNotePdf } from '../booking.pdf.generator'
 import { verifyArtistNoShow } from '../../Quote/quote.cancellation'
@@ -454,5 +455,56 @@ describe('queued sign-off payout for a quote booking', () => {
 
   it('keeps an advance the sign-off payout itself carries', async () => {
     assert.strictEqual(await queue('pending'), 766.5)
+  })
+})
+
+describe('what the client is shown for a late cancellation', () => {
+  const booking = (data: any = {}) => ({
+    status: 'confirmed',
+    initialPayment: { status: 'captured', amount: 200 },
+    balancePayment: { status: 'captured', amount: 800 },
+    artistNetPayout: 780,
+    ...data,
+  })
+
+  it('is half the payout once paid in full', () => {
+    assert.strictEqual(lateCancellationCredit(booking()), 390)
+  })
+
+  it('is only the restored credit while the balance is unpaid', () => {
+    const unpaid = { balancePayment: { status: 'pending', amount: 800 } }
+    assert.strictEqual(lateCancellationCredit(booking(unpaid)), 0)
+    assert.strictEqual(
+      lateCancellationCredit(booking({ ...unpaid, platformCreditApplied: 50 })),
+      50
+    )
+  })
+
+  it('is left out once the booking is closed', () => {
+    assert.strictEqual(lateCancellationCredit(booking({ status: 'cancelled' })), undefined)
+  })
+})
+
+describe('emails in the timeline', () => {
+  const read = async (viewer: any) => {
+    fake(BookingHistory, 'find', () =>
+      query([
+        {
+          milestone: 'artist_accepted',
+          title: 'Professional Accepted',
+          performedByRole: 'artist',
+          performedBy: { _id: ARTIST, name: 'Mitu', email: 'mitu@example.com' },
+        },
+      ])
+    )
+    const booking = { _id: 'booking1', customer: 'cust1', artist: ARTIST }
+    const [entry] = await bookingServices.getBookingTimelineFromHistory(booking, viewer)
+    return entry.performedBy
+  }
+
+  it('are hidden from the client and kept for admins', async () => {
+    assert.strictEqual((await read(customer)).email, undefined)
+    assert.strictEqual((await read(customer)).name, 'Mitu')
+    assert.strictEqual((await read({ _id: 'a1', role: 'admin' })).email, 'mitu@example.com')
   })
 })
