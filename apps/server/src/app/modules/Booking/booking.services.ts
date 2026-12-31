@@ -2794,8 +2794,9 @@ const payBalanceUnlocked = async (user: IUser, bookingId: string, paymentMethodI
   if (!claimed) {
     throw new AppError(httpStatus.BAD_REQUEST, 'The balance payment is already being processed')
   }
-  // Keeps the in-memory copy in step, so a later save writes whatever status follows
+  // Keeps the in-memory copy in step, so a later save writes whatever status and paidAt follow
   booking.balancePayment.status = PAYMENT_STAGE_STATUS.PROCESSING
+  booking.balancePayment.paidAt = claimed.balancePayment?.paidAt
 
   const transferGroup = booking.bookingGroupId || `GRP-${booking.bookingNumber}`
   const balanceDueAt =
@@ -5959,6 +5960,7 @@ const reportCustomerNoShowUnlocked = async (
 
   if (claimedBalance) {
     booking.balancePayment.status = PAYMENT_STAGE_STATUS.PROCESSING
+    booking.balancePayment.paidAt = claimedBalance.balancePayment?.paidAt
     try {
       const piParams: any = {
         amount: Math.round(booking.balancePayment.amount * 100),

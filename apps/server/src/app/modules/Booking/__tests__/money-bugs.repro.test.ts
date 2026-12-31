@@ -22,6 +22,7 @@ import {
   PromoCodeUsage,
 } from '@repo/db'
 import { stripe } from '@app/libs/stripe'
+import { accountServices } from '../../Account/account.services'
 import { walletServices } from '../../Wallet/wallet.services'
 import { notificationServices } from '../../Notification/notification.services'
 import { bookingServices } from '../booking.services'
@@ -516,5 +517,88 @@ describe('16. two requests for one professional', () => {
     }
     await Promise.all([withArtistLock('a1', task('first')), withArtistLock('a1', task('second'))])
     assert.deepStrictEqual(order, ['first start', 'first end', 'second start', 'second end'])
+  })
+})
+
+// A real mongoose document: only it shows which fields save() would actually write
+describe('17. a failed charge leaves no paidAt behind', () => {
+  const hydrated = (data: any) => {
+    data.balancePayment.paidAt = null // as stored after an earlier failure
+    const booking: any = Booking.hydrate({
+      _id: '64b000000000000000000001',
+      bookingNumber: 'BK-TEST-0001',
+      customer: '64b000000000000000000002',
+      artist: '64b000000000000000000003',
+      source: 'direct',
+      startTime: '10:00',
+      stripePaymentMethodId: 'pm_fake',
+      initialPayment: { status: 'captured', amount: 22 },
+      ...data,
+    })
+    // What MongoDB would hold: the claim writes it, save() writes only what changed
+    const stored: any = {
+      'balancePayment.status': booking.balancePayment.status,
+      'balancePayment.paidAt': null,
+    }
+    booking.save = async () => Object.assign(stored, booking.getChanges().$set)
+    fake(Booking, 'findOneAndUpdate', async (_filter: any, update: any) => {
+      Object.assign(stored, update.$set)
+      return { balancePayment: { paidAt: stored['balancePayment.paidAt'] } }
+    })
+    fake(stripe.paymentIntents, 'create', async () => {
+      throw new Error('Card declined')
+    })
+    return { booking, stored }
+  }
+
+  it('second failed "Pay balance" attempt', async () => {
+    const { booking, stored } = hydrated({
+      status: 'confirmed',
+      bookingDate: new Date(Date.now() + 86_400_000),
+      balancePayment: {
+        status: 'failed',
+        amount: 88,
+        dueDate: new Date(),
+        rectificationDeadline: new Date(Date.now() + 3_600_000),
+      },
+    })
+    fake(Booking, 'findOne', () => query(booking))
+    fake(PaymentMethod, 'findOne', () => query({ stripePaymentMethodId: 'pm_fake' }))
+
+    await assert.rejects(bookingServices.payBalance(customer, 'booking17'), /Card declined/)
+    assert.strictEqual(stored['balancePayment.status'], 'failed')
+    assert.strictEqual(stored['balancePayment.paidAt'], null)
+  })
+
+  it('declined charge while reporting a no-show', async () => {
+    const { booking, stored } = hydrated({
+      status: 'confirmed',
+      bookingDate: new Date(Date.now() - 2 * 86_400_000),
+      balancePayment: { status: 'pending', amount: 88 },
+    })
+    fake(Booking, 'findById', () => query(booking))
+    fake(notificationServices, 'sendNotification', async () => null)
+
+    await bookingServices
+      .reportCustomerNoShow({ _id: '64b000000000000000000003' } as any, 'booking17b')
+      .catch(() => null)
+    assert.strictEqual(stored['balancePayment.status'], 'pending')
+    assert.strictEqual(stored['balancePayment.paidAt'], null)
+  })
+})
+
+describe('18. "Manage Account" for an active Stripe account', () => {
+  it('returns the Stripe dashboard link', async () => {
+    fake(ArtistProfile, 'findOne', () => query({ _id: 'profile1' }))
+    fake(Account, 'findOne', () => query({ account: 'acct_fake', status: 'active' }))
+    fake(stripe.accounts, 'createLoginLink', async (id: string) => ({
+      url: `https://connect.stripe.com/express/${id}`,
+    }))
+
+    const result = await accountServices.connectStripeAccount({
+      _id: 'artist1',
+      isProfileCompleted: true,
+    } as any)
+    assert.strictEqual(result.url, 'https://connect.stripe.com/express/acct_fake')
   })
 })
