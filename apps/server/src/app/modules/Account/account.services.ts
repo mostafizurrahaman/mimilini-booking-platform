@@ -29,8 +29,11 @@ const connectStripeAccount = async (user: IUser) => {
   })
 
   if (existingAccount) {
+    // "Manage Account": an onboarded account gets its Stripe Express dashboard instead
     if (existingAccount.status === accountStatus.ACTIVE) {
-      throw new AppError(httpStatus.BAD_REQUEST, 'You already have an active connected account.')
+      const { url } = await stripe.accounts.createLoginLink(existingAccount.account)
+
+      return { url }
     }
 
     const url = await regenerateConnectedAccountLink(existingAccount.account)
